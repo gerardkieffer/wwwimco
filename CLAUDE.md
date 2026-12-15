@@ -20,6 +20,9 @@ pitfalls met during development.
 - `PathClaims` hands out output names per batch: never a listed source, never a name
   already given out, an existing file only if `approved` (or `overwrite=True`),
   otherwise `name-1.ext`, `name-2.ext`, …
+  `reserve_names()` reserves every planned name in list order before the threads start,
+  so two images with the same stem get the same names as `find_conflicts()` asked about,
+  whichever finishes first.
 - `find_conflicts()` lists existing files before converting (GUI asks
   Overwrite / Overwrite all / Cancel); the approved list goes to `PathClaims`.
 - `convert_file()` writes every size/format to `.name.part` and `_commit()` moves
@@ -28,7 +31,9 @@ pitfalls met during development.
 - `convert_file(..., avif_mode)` encodes in memory (`_encode`), then writes the chosen bytes
   to the `.part` files. The user's quality is the WebP quality. `avif_mode="match"`
   (default): `match_avif()` searches the AVIF quality per output width, see below;
-  `"simple"`: same number for both. `Result.avif_quality` holds width → AVIF quality used.
+  `"simple"`: same number for both. `Result.avif_quality` holds width → AVIF quality used,
+  `Result.webp_size` width → WebP bytes, also for a reference WebP that was not written
+  (so the GUI can flag an AVIF larger than the WebP when only AVIF is ticked).
 - `enable_file_drop()` adds Explorer drag and drop with the Win32 file-drop API
   (ctypes, chains the Tk top-level window procedure, queues paths; the GUI polls
   the queue every 150 ms and ignores it while a dialog has the grab).
@@ -50,7 +55,13 @@ both formats; no table.
 
 `match_avif()`: try 1 at `q − AVIF_FIRST_OFFSET` (8); if outside 0.90–1.00 × WebP,
 try 2 at `q1 + (ln 0.95 − ln r1) / (0.03 + 0.02·|ln r1|)` where `r1` = try-1 AVIF/WebP.
-Keep the highest-quality try inside the range, else the closest one (log distance).
+Keep the highest-quality try inside the range, else the closest one (log distance),
+except when every try is above `AVIF_GIVE_UP` (1.10) × WebP: then keep the
+highest-quality try. Reason: on small outputs AVIF's fixed overhead keeps it above the
+WebP at any quality. Measured at WebP q75/q85, try 1 → try 2 (AVIF/WebP): deer at 48 px
+4.55 → 3.95 (q67 → q41), 96 px 2.43 → 1.90, 150 px 1.85 → 1.30; landscape at 48 px
+2.01 → 1.57. From 250 px (deer) or 96 px (landscape) try 2 lands at 0.93–1.04, so the
+rule only affects outputs that cannot get near the WebP.
 
 How the constants were chosen: size curves measured (WebP q50…95 `method=6`, every
 AVIF q0…100 `speed=6`) for 11 images: the two photos above (copies of 1600×2000 and
@@ -70,7 +81,9 @@ on the cached curves. Findings:
   *above* the WebP for WebP q55–85 (was 8–18 %), the graphic stays far below.
 
 So: photos with ordinary detail land in the range; very smooth or flat images may not.
-The orange `AVIF +N% vs WebP` flag remains for the cases that end above the WebP.
+The orange `AVIF +N% vs WebP` flag remains for the cases that end above the WebP
+(compared with the reference WebP too when only AVIF is ticked). In Simple mode the
+text is shown but the row is not turned orange, since a larger AVIF is normal there.
 
 ## Tests performed
 The test scripts were written during development and are **not in the repo** (they
@@ -99,9 +112,23 @@ used local paths and the two calibration images). What they covered:
   AVIF tries and an AVIF failure on the second try leave no files and keep the old
   one; `match_avif` clamps at q0 and q100; `avif_mode` sanitising (missing, bogus,
   non-string).
+- **1.2.0 on Windows** (Python 3.14.7, Pillow 13.0.0): the three earlier engine scripts
+  and `--selftest` pass. A GUI script checks:
+  - the hint next to Quality in both modes;
+  - the Settings radios (start at Match, Save stores `simple` and updates the hint);
+  - `(q70)` in the Result column in Match mode and `(q80)` in Simple mode;
+  - that `avif_mode` is kept on close and that the window still fits the options row.
+
+  Screenshots of the main window and Settings were checked. `match_avif` was run on the
+  full-size `Landscape_photo.jpg` (3264×2448) and `Animal_Portrait.jpg` (3456×4320) at
+  WebP 75/80/85, original and 1200 px. 8 of 12 land in the range; the others end at
+  0.864–0.884 or 1.002 × WebP.
+- **1.2.0 review fixes** (19 engine checks, GUI script extended):
+  - the `AVIF_GIVE_UP` rule on real thumbnails (48/96/150 px keep try 1; 400 px still matched) and with faked encoders (all tries above 1.10, one at 1.05, both far below);
+  - `avif_vs_webp` with reference WebP sizes; `Result.webp_size` for AVIF-only output (reference not written) and equal to the written WebP otherwise;
+  - name reservations: two same-stem sources where the second finishes first still get `photo.webp` / `photo-1.webp` in list order, matching `find_conflicts`; a file created after reserving is not overwritten; unreserved names and other sources behave as before;
+  - GUI: the hint greyed without AVIF; "from the next conversion" while a run uses another mode, removed when it ends; Simple mode shows `AVIF +N% vs WebP` without turning the row orange; AVIF-only thumbnail flagged orange against the reference WebP; the result text fits the wider Result column at the default window size; window width at ×1/×1.5/×2 scaling.
 - **Not tested**:
-  - the 1.2.0 GUI changes (Settings radio buttons, hint next to Quality, `(qNN)` in the
-    Result column): written in a container without tkinter, only compiled and read;
   - a real mouse drag from Explorer;
   - drops into an elevated (administrator) instance;
   - real (not simulated) 150 %/200 % Windows scaling;
@@ -128,4 +155,7 @@ used local paths and the two calibration images). What they covered:
 ## Release checklist
 1. Bump `APP_VERSION` in `wwwimco.py`.
 2. `build.bat` (or the PyInstaller line from it), then `dist\wwwimco.exe --selftest report.txt` → `OK …`.
+   Build with a Python that has Pillow 13.0.0 (libwebp 1.6.0, libavif 1.4.2), on which the
+   AVIF constants were tuned. `build.bat` upgrades Pillow to the newest version: after an
+   upgrade, re-measure AVIF/WebP ratios before releasing, since a new encoder can shift them.
 3. Commit, push, `gh release create vX.Y.Z dist/wwwimco.exe --target main --title "wwwimco X.Y.Z" --notes-file notes.md`.

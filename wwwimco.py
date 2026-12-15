@@ -60,6 +60,9 @@ QUALITY_VERY_HIGH = 85
 #   AVIF_SIZE_SLOPE + AVIF_SLOPE_GROWTH * |ln(first AVIF / WebP)|   per quality point
 # (images whose first try is far off turned out to have steeper curves). The real slope
 # varies 0.01-0.1 between images, so the range is not always reached; then the closest
+# try is kept. Exception: if every try is more than AVIF_GIVE_UP times the WebP, the goal
+# is out of reach (AVIF's fixed overhead dominates small images, e.g. thumbnails of
+# 150 px and less): lowering the quality would only cost quality, so the highest-quality
 # try is kept. Constants chosen by simulation on measured curves, see CLAUDE.md.
 # "simple" mode uses the same number for both formats.
 AVIF_MODES = ("match", "simple")
@@ -69,6 +72,7 @@ AVIF_MATCH_TRIES = 2
 AVIF_FIRST_OFFSET = 8
 AVIF_SIZE_SLOPE = 0.03
 AVIF_SLOPE_GROWTH = 0.02
+AVIF_GIVE_UP = 1.10               # every try above this AVIF/WebP ratio: keep the best quality
 
 
 MODERN_FORMATS = {"WEBP": "webp", "AVIF": "avif"}  # PIL format name -> extension
@@ -225,6 +229,7 @@ class Result:
     outputs: list[tuple[str, Path, int, int]] = field(default_factory=list)  # (ext, path, bytes, width)
     message: str = ""
     avif_quality: dict[int, int] = field(default_factory=dict)  # width -> AVIF quality used
+    webp_size: dict[int, int] = field(default_factory=dict)     # width -> WebP bytes, also if not written
 
 
 def probe(path: str | Path, magick: str = "") -> Source:
@@ -344,7 +349,11 @@ class PathClaims:
     A name is refused (and the next one, 'name-1.ext', 'name-2.ext', ... tried) when it
     is the file being converted, any other source of the batch (`protected`), a name
     already handed out in this batch, or a file that already exists - unless the user
-    agreed to replace that file (`approved`) or `overwrite` is on."""
+    agreed to replace that file (`approved`) or `overwrite` is on.
+
+    Names can be reserved in list order before the threads start (`reserve`), so which
+    image gets 'photo.webp' and which 'photo-1.webp' does not depend on which finishes
+    first, and matches what find_conflicts() asked about."""
 
     def __init__(self, protected=(), overwrite: bool = False, approved=()) -> None:
         self._lock = threading.Lock()
@@ -352,10 +361,21 @@ class PathClaims:
         self._protected = {_path_key(Path(p)) for p in protected}
         self._overwrite = overwrite
         self._approved = {_path_key(Path(p)) for p in approved}
+        self._reserved: dict[tuple[str, str], Path] = {}   # (source, wanted name) -> name
+
+    def reserve(self, outdir: Path, stem: str, ext: str, source: Path) -> Path:
+        p = self.claim(outdir, stem, ext, source)
+        with self._lock:
+            self._reserved[(_path_key(Path(source)), _path_key(outdir / f"{stem}.{ext}"))] = p
+        return p
 
     def claim(self, outdir: Path, stem: str, ext: str, source: Path) -> Path:
         src_key = _path_key(source)
         with self._lock:
+            r = self._reserved.pop((src_key, _path_key(outdir / f"{stem}.{ext}")), None)
+            # a reserved name is used unless a file appeared there since and was not approved
+            if r is not None and (self._overwrite or _path_key(r) in self._approved or not r.exists()):
+                return r
             n = 0
             while True:
                 cand = outdir / (f"{stem}.{ext}" if n == 0 else f"{stem}-{n}.{ext}")
@@ -368,20 +388,33 @@ class PathClaims:
                 n += 1
 
 
-def find_conflicts(jobs, protected=()) -> list[Path]:
-    """Existing files the batch would replace. `jobs`: (Source, Plan, output folder) items.
-    Asked before converting; names are allocated as convert_file() does, from the probed size."""
-    claims = PathClaims(protected=protected, overwrite=True)
-    found: list[Path] = []
+def _planned_names(jobs):
+    """(source, output folder, stem, ext) of every output of `jobs` ((Source, Plan, output
+    folder) items), in list order, from the probed size: the names convert_file() will ask for."""
     for src, plan, outdir in jobs:
         if plan.action != "convert":
             continue
         for w in output_widths(src.width, plan.sizes, src.modern):
             for ext in plan.outputs:
-                p = claims.claim(Path(outdir), output_stem(src, w, plan.suffix), ext, src.path)
-                if p.exists():
-                    found.append(p)
+                yield src, Path(outdir), output_stem(src, w, plan.suffix), ext
+
+
+def find_conflicts(jobs, protected=()) -> list[Path]:
+    """Existing files the batch would replace. `jobs`: (Source, Plan, output folder) items.
+    Asked before converting; names are allocated as reserve_names() then does."""
+    claims = PathClaims(protected=protected, overwrite=True)
+    found: list[Path] = []
+    for src, outdir, stem, ext in _planned_names(jobs):
+        p = claims.claim(outdir, stem, ext, src.path)
+        if p.exists():
+            found.append(p)
     return found
+
+
+def reserve_names(claims: PathClaims, jobs) -> None:
+    """Reserve the output names of `jobs` in list order, before converting in parallel."""
+    for src, outdir, stem, ext in _planned_names(jobs):
+        claims.reserve(outdir, stem, ext, src.path)
 
 
 def _icc_for_rgb(icc: bytes | None) -> bytes | None:
@@ -422,10 +455,13 @@ def _load(src: Source, magick: str):
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def avif_vs_webp(outputs) -> float | None:
+def avif_vs_webp(outputs, webp_sizes=None) -> float | None:
     """How much larger (in %) the AVIF is than the WebP of the same width, for the largest
-    width where it is larger; None if the AVIF is never larger (or not both were made)."""
+    width where it is larger; None if the AVIF is never larger (or no WebP to compare with).
+    `webp_sizes` (width -> bytes) adds WebPs that were encoded for comparison but not written."""
     by = {}
+    for width, size in (webp_sizes or {}).items():
+        by.setdefault(width, {})["webp"] = size
     for ext, _, size, width in outputs:
         by.setdefault(width, {})[ext] = size
     worse = [w for w, f in by.items() if "webp" in f and "avif" in f and f["avif"] > f["webp"]]
@@ -461,8 +497,9 @@ def match_avif(im: Image.Image, webp_size: int, quality: int, kw: dict,
                cancel: threading.Event | None = None) -> tuple[bytes, int]:
     """Encode `im` as AVIF with a quality chosen so the file is AVIF_MATCH_RANGE times
     `webp_size` (the WebP of the same image at `quality`). At most AVIF_MATCH_TRIES encodes.
-    Returns (AVIF data, AVIF quality). If no try is in the range, the closest is kept
-    (then the smaller file, then the higher quality); within the range, the highest quality."""
+    Returns (AVIF data, AVIF quality). Within the range, the highest quality is kept. If no
+    try is in the range, the closest (then the smaller file, then the higher quality), except
+    when every try is above AVIF_GIVE_UP x WebP: then the highest quality (see above)."""
     lo, hi = AVIF_MATCH_RANGE
 
     def miss(size: int) -> float:  # how far outside the range, as a log ratio; 0 = inside
@@ -485,8 +522,12 @@ def match_avif(im: Image.Image, webp_size: int, quality: int, kw: dict,
             break
         q = nq
     inside = [t for t in tries if miss(len(t[1])) == 0]
-    q, data = (max(inside, key=lambda t: t[0]) if inside
-               else min(tries, key=lambda t: (miss(len(t[1])), len(t[1]), -t[0])))
+    if inside:
+        q, data = max(inside, key=lambda t: t[0])
+    elif all(len(d) > AVIF_GIVE_UP * webp_size for _, d in tries):
+        q, data = max(tries, key=lambda t: t[0])
+    else:
+        q, data = min(tries, key=lambda t: (miss(len(t[1])), len(t[1]), -t[0]))
     return data, q
 
 
@@ -504,6 +545,7 @@ def convert_file(src: Source, plan: Plan, outdir: Path, quality: int, claims: Pa
     # So a failure or a cancel leaves no partial files and keeps the files it would replace.
     staged: list[tuple[Path, Path, str, int]] = []   # (tmp, final path, ext, width)
     avif_q: dict[int, int] = {}
+    webp_sz: dict[int, int] = {}
     try:
         im, icc = _load(src, magick)
         # decided on the image as actually loaded (after EXIF rotation), never enlarged
@@ -520,6 +562,7 @@ def convert_file(src: Source, plan: Plan, outdir: Path, quality: int, claims: Pa
             # in "match" mode the WebP is also the size the AVIF aims at, even when not written
             if "webp" in plan.outputs or ("avif" in plan.outputs and match):
                 data["webp"] = _encode(v, "webp", quality, kw)
+                webp_sz[w] = len(data["webp"])
             if "avif" in plan.outputs:
                 _check_cancel(cancel)
                 if match:
@@ -534,7 +577,7 @@ def convert_file(src: Source, plan: Plan, outdir: Path, quality: int, claims: Pa
                 tmp.write_bytes(data[ext])
         _commit([(tmp, path) for tmp, path, _, _ in staged])
         return Result("done", [(ext, path, path.stat().st_size, w) for _, path, ext, w in staged],
-                      avif_quality=avif_q)
+                      avif_quality=avif_q, webp_size=webp_sz)
     except BaseException as e:  # report per file, keep the batch going
         for tmp, _, _, _ in staged:
             tmp.unlink(missing_ok=True)
@@ -786,6 +829,7 @@ def run_gui() -> None:
             self.q: queue.Queue = queue.Queue()
             self.cancel = threading.Event()
             self.running = False
+            self.batch_mode = ""   # AVIF mode of the running (or last) conversion
             self.closed = False
             self.done_count = 0
             self.total = 0
@@ -892,11 +936,13 @@ def run_gui() -> None:
             self.tree.heading("type", text="Type")
             self.tree.heading("plan", text="Plan")
             self.tree.heading("result", text="Result")
-            self.tree.column("#0", width=230)
-            self.tree.column("dims", width=90, anchor="center")
-            self.tree.column("type", width=60, anchor="center")
-            self.tree.column("plan", width=290)
-            self.tree.column("result", width=220)
+            # the result text is the longest ("WEBP 342 KB · AVIF 328 KB (q70) (−82% vs 1.8 MB)");
+            # it gets the room, and the extra width when the window is enlarged
+            self.tree.column("#0", width=190, stretch=False)
+            self.tree.column("dims", width=80, anchor="center", stretch=False)
+            self.tree.column("type", width=50, anchor="center", stretch=False)
+            self.tree.column("plan", width=250, stretch=False)
+            self.tree.column("result", width=340, stretch=True)
             self.tree.tag_configure("skip", foreground="#777")
             self.tree.tag_configure("error", foreground="#b00020")
             self.tree.tag_configure("done", foreground="#0a7a2f")
@@ -1017,9 +1063,12 @@ def run_gui() -> None:
                 return QUALITY_HIGH
 
         def show_avif_mode(self):
-            simple = self.settings["avif_mode"] == "simple"
-            self.lbl_avif_mode.config(text="AVIF: same number (simple mode)" if simple
-                                      else "AVIF: matched to 0–10 % below the WebP")
+            mode = self.settings["avif_mode"]
+            txt = "AVIF: same number (simple mode)" if mode == "simple" else "AVIF: aims at 0–10 % below the WebP"
+            if self.running and mode != self.batch_mode:
+                txt += " – from the next conversion"
+            self.lbl_avif_mode.config(text=txt)
+            self.lbl_avif_mode.state(["!disabled"] if self.v_avif.get() else ["disabled"])  # grey without AVIF
 
         def formats(self) -> list[str]:
             return [e for e, v in (("webp", self.v_webp), ("avif", self.v_avif)) if v.get()]
@@ -1034,6 +1083,7 @@ def run_gui() -> None:
             self.sp_q.config(state="normal" if self.v_qc.get() == "custom" else "disabled")
             several = len(self.target_sizes()) > 1
             self.lbl_suffix.config(text="– always added when several sizes are ticked" if several else "")
+            self.show_avif_mode()
             self.refresh_plans()
 
         def refresh_plans(self, only=None):
@@ -1189,10 +1239,11 @@ def run_gui() -> None:
             self.pending = {iid for iid, *_ in jobs}
             self.batch = set(self.sources)  # rows present when the batch started
             self.fatal = ""
+            self.batch_mode = self.settings["avif_mode"]  # a change in Settings applies to the next run
             self.worker = threading.Thread(
                 target=self._worker, daemon=True,
                 args=(jobs, quality, magick, protected, conflicts, self.settings["threads"],
-                      self.settings["avif_mode"]))
+                      self.batch_mode))
             self.worker.start()
             self.after(100, self._poll)
 
@@ -1201,6 +1252,7 @@ def run_gui() -> None:
                 # no file of the list may be overwritten, whatever the output folder is; other
                 # existing files only if approved above (anything new since then gets a number)
                 claims = PathClaims(protected=protected, approved=approved)
+                reserve_names(claims, [(src, plan, od) for _, src, plan, od in jobs])
                 new_dirs = {od for *_, od in jobs if not od.exists()}  # removed again if left empty
 
                 def one(job):
@@ -1255,14 +1307,15 @@ def run_gui() -> None:
                         if src.size:
                             change = (best - src.size) * 100 / src.size
                             if best >= src.size:
-                                txt += f"   (+{change:.0f}% – LARGER than the {fmt_size(src.size)} source)"
+                                txt += f"  (+{change:.0f}% – LARGER than the {fmt_size(src.size)} source)"
                                 tag = "warn"
                             else:
-                                txt += f"   (−{-change:.0f}% vs {fmt_size(src.size)})"
-                        avif_big = avif_vs_webp(res.outputs)
+                                txt += f"  (−{-change:.0f}% vs {fmt_size(src.size)})"
+                        # also against the WebP encoded only for comparison (AVIF alone, match mode)
+                        avif_big = avif_vs_webp(res.outputs, res.webp_size)
                         if avif_big is not None:
-                            txt += f"   · AVIF {avif_big:+.0f}% vs WebP"
-                            if tag == "done":
+                            txt += f"  · AVIF {f'+{avif_big:.0f}' if avif_big >= 0.5 else '+<1'}% vs WebP"
+                            if tag == "done" and self.batch_mode != "simple":  # expected in simple mode
                                 tag = "warn"
                         self.tree.set(iid, "result", txt)
                         self.tree.item(iid, tags=(tag,))
@@ -1275,6 +1328,7 @@ def run_gui() -> None:
                 pass
             if finished:
                 self.running = False
+                self.show_avif_mode()  # drop "from the next conversion"
                 self.btn.config(text="Convert", state="normal")
                 # rows added while converting got no plan yet (results of this batch keep theirs)
                 self.refresh_plans(only=set(self.sources) - self.batch)
