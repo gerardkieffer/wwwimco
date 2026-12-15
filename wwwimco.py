@@ -25,7 +25,7 @@ from PIL import Image, ImageOps
 
 APP_NAME = "wwwimco"
 APP_LONG_NAME = "World Wide Web Image Converter"
-APP_VERSION = "1.0"
+APP_VERSION = "1.0.1"
 COPYRIGHT = "© Gérard Kieffer"
 
 # ---------------------------------------------------------------- configuration
@@ -79,14 +79,29 @@ def fmt_size(n: int) -> str:
     return f"{n / 1024 / 1024:.1f} MB"
 
 
-def find_magick(configured: str = "") -> str:
-    """Locate ImageMagick: configured path, next to the app, then PATH. '' if none."""
-    if configured and Path(configured).is_file():
-        return configured
+def find_bundled_magick() -> str:
+    """A magick.exe shipped next to the program ('' if none). Never used automatically:
+    the user has to pick it in Settings, so a stray magick.exe is not run unasked."""
     for cand in (app_dir() / "magick.exe", app_dir() / "ImageMagick" / "magick.exe"):
         if cand.is_file():
             return str(cand)
-    return shutil.which("magick") or ""
+    return ""
+
+
+def find_magick(configured: str = "") -> str:
+    """The ImageMagick to use: the path chosen in Settings, else one on PATH. '' if none.
+
+    PATH is searched by hand: shutil.which() on Windows also looks in the current
+    directory first, which could pick up a magick.exe dropped next to the program."""
+    if configured:
+        return configured if Path(configured).is_file() else ""
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        d = d.strip().strip('"')
+        if d and d != os.curdir:
+            cand = Path(d) / "magick.exe"
+            if cand.is_file():
+                return str(cand)
+    return ""
 
 
 def _run_magick(args: list[str]) -> subprocess.CompletedProcess:
@@ -102,6 +117,7 @@ def settings_path() -> Path:
 DEFAULT_SETTINGS = {
     "magick_path": "",
     "threads": max(1, min(4, os.cpu_count() or 2)),
+    "overwrite": False,    # replace existing files in the output folder instead of numbering
     "webp": True,
     "avif": True,
     "quality_choice": "high",  # high | very | custom
@@ -115,9 +131,21 @@ DEFAULT_SETTINGS = {
 def load_settings() -> dict:
     s = dict(DEFAULT_SETTINGS)
     try:
-        s.update(json.loads(settings_path().read_text(encoding="utf-8")))
+        loaded = json.loads(settings_path().read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            s.update(loaded)
     except Exception:
         pass
+    # a hand-edited or damaged file must not be able to break the app
+    try:
+        s["threads"] = max(1, min(16, int(s["threads"])))
+    except (TypeError, ValueError):
+        s["threads"] = DEFAULT_SETTINGS["threads"]
+    for key in ("magick_path", "out_dir", "preset", "quality_choice"):
+        if not isinstance(s[key], str):
+            s[key] = DEFAULT_SETTINGS[key]
+    for key in ("webp", "avif", "overwrite"):
+        s[key] = bool(s[key])
     return s
 
 
@@ -150,6 +178,7 @@ class Plan:
     outputs: list[str] = field(default_factory=list)  # output extensions
     resize_to: int | None = None
     note: str = ""
+    max_width: int | None = None  # the chosen target width; never enlarge beyond the source
 
 
 @dataclass
@@ -167,18 +196,25 @@ def probe(path: str | Path, magick: str = "") -> Source:
         return Source(p, error=f"Cannot read: {e.strerror or e}")
     try:
         with Image.open(p) as im:
-            return Source(
-                p, im.format or "", im.width, im.height,
-                animated=bool(getattr(im, "is_animated", False)),
-                modern=(im.format in MODERN_FORMATS), size=size,
-            )
+            fmt = im.format or ""
+            w, h = im.width, im.height
+            try:  # EXIF orientation 5-8 displays the image rotated by 90 degrees
+                if im.getexif().get(274) in (5, 6, 7, 8):
+                    w, h = h, w
+            except Exception:
+                pass
+            # MPO (many camera JPEGs) and multi-page TIFF report several frames but
+            # are ordinary still images: only the first frame is converted.
+            animated = bool(getattr(im, "is_animated", False)) and fmt not in ("MPO", "TIFF")
+            return Source(p, fmt, w, h, animated=animated,
+                          modern=(fmt in MODERN_FORMATS), size=size)
     except Exception:
         pass
     if p.suffix.lower() in MAGICK_EXTS:
         if not magick:
             return Source(p, size=size, error="Needs ImageMagick (File ▸ Settings)")
         try:
-            r = _run_magick([magick, "identify", "-format", "%w %h", f"{p}[0]"])
+            r = _run_magick([magick, f"{p}[0]", "-auto-orient", "-format", "%w %h", "info:"])
             w, h = (int(x) for x in r.stdout.split()[:2])
             return Source(p, p.suffix.lstrip(".").upper(), w, h, via_magick=True, size=size)
         except Exception:
@@ -198,46 +234,64 @@ def make_plan(src: Source, formats: list[str], target_w: int | None) -> Plan:
         name = MODERN_FORMATS[src.fmt].upper()
         if needs_resize:
             return Plan("convert", [MODERN_FORMATS[src.fmt]], target_w,
-                        f"{name} – already web format, resize only → {target_w} px")
+                        f"{name} – already web format, resize only → {target_w} px",
+                        max_width=target_w)
         if smaller:
             return Plan("skip", note=f"{name} – already web format and smaller than target ({src.width} px)")
         return Plan("skip", note=f"{name} – already web format; choose a size to resize")
     if not formats:
         return Plan("skip", note="No output format selected")
     if needs_resize:
-        return Plan("convert", list(formats), target_w, f"Resize → {target_w} px")
+        return Plan("convert", list(formats), target_w, f"Resize → {target_w} px", max_width=target_w)
     if smaller:
         return Plan("convert", list(formats), None,
-                    f"Smaller than target – kept at {src.width} px (not enlarged)")
+                    f"Smaller than target – kept at {src.width} px (not enlarged)", max_width=target_w)
     return Plan("convert", list(formats), None, "Original size")
 
 
-class PathClaims:
-    """Thread-safe: makes sure two files of one batch never write the same output."""
+def _path_key(p: Path) -> str:
+    try:
+        p = p.resolve()
+    except OSError:
+        p = p.absolute()
+    return os.path.normcase(str(p))
 
-    def __init__(self) -> None:
+
+class PathClaims:
+    """Thread-safe output-name allocator for one batch.
+
+    A name is refused (and the next one, 'name-1.ext', 'name-2.ext', ... tried) when it
+    is the file being converted, any other source of the batch (`protected`), a name
+    already handed out in this batch, or - unless `overwrite` is on - any file that
+    already exists in the output folder."""
+
+    def __init__(self, protected=(), overwrite: bool = False) -> None:
         self._lock = threading.Lock()
         self._claimed: set[str] = set()
+        self._protected = {_path_key(Path(p)) for p in protected}
+        self._overwrite = overwrite
 
     def claim(self, outdir: Path, stem: str, ext: str, source: Path) -> Path:
+        src_key = _path_key(source)
         with self._lock:
             n = 0
             while True:
-                suffix = "" if n == 0 else (f"-resized" if n == 1 else f"-resized{n}")
-                cand = outdir / f"{stem}{suffix}.{ext}"
-                key = str(cand).lower()
-                same_as_source = cand.exists() and _same_file(cand, source)
-                if key not in self._claimed and not same_as_source:
+                cand = outdir / (f"{stem}.{ext}" if n == 0 else f"{stem}-{n}.{ext}")
+                key = _path_key(cand)
+                taken = (key in self._claimed or key in self._protected or key == src_key
+                         or (cand.exists() and not self._overwrite))
+                if not taken:
                     self._claimed.add(key)
                     return cand
                 n += 1
 
 
-def _same_file(a: Path, b: Path) -> bool:
-    try:
-        return a.samefile(b)
-    except OSError:
-        return False
+def _icc_for_rgb(icc: bytes | None) -> bytes | None:
+    """Keep an embedded profile only if it describes RGB data (not Gray, CMYK, Lab...),
+    because every output is written as RGB / RGBA."""
+    if icc and len(icc) >= 20 and icc[16:20] == b"RGB ":
+        return icc
+    return None
 
 
 def _load(src: Source, magick: str):
@@ -254,9 +308,7 @@ def _load(src: Source, magick: str):
         else:
             im = Image.open(src.path)
         im.load()
-        icc = im.info.get("icc_profile")
-        if im.mode == "CMYK":
-            icc = None  # CMYK profile would be wrong for the RGB output
+        icc = _icc_for_rgb(im.info.get("icc_profile"))
         im = ImageOps.exif_transpose(im)
         if im.mode in ("I;16", "I;16L", "I;16B", "I"):
             try:
@@ -265,6 +317,7 @@ def _load(src: Source, magick: str):
                 pass
         has_alpha = im.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in im.info
         im = im.convert("RGBA" if has_alpha else "RGB")
+        im.info.pop("icc_profile", None)  # the encoders would otherwise re-read the unfiltered profile from here
         return im, icc
     finally:
         if tmp_dir:
@@ -277,24 +330,40 @@ def convert_file(src: Source, plan: Plan, outdir: Path, quality: int, claims: Pa
         return Result("cancelled", message="Cancelled")
     if plan.action != "convert":
         return Result("skipped", message=plan.note)
+    written: list[Path] = []
     try:
         im, icc = _load(src, magick)
-        if plan.resize_to and im.width > plan.resize_to:
-            h = max(1, round(im.height * plan.resize_to / im.width))
-            im = im.resize((plan.resize_to, h), Image.LANCZOS)
+        # decided on the image as actually loaded (after EXIF rotation), never enlarged
+        target = plan.max_width or plan.resize_to
+        resized = False
+        if target and im.width > target:
+            h = max(1, round(im.height * target / im.width))
+            im = im.resize((target, h), Image.LANCZOS)
+            resized = True
+        if src.modern and not resized:
+            return Result("skipped", message=f"{src.fmt} – already web format, nothing to resize")
         outdir.mkdir(parents=True, exist_ok=True)
         outputs = []
         for ext in plan.outputs:
             path = claims.claim(outdir, src.path.stem, ext, src.path)
+            tmp = path.with_name(f".{path.name}.part")  # written aside, then renamed: no partial files
             kw = {"icc_profile": icc} if icc else {}
-            if ext == "webp":
-                im.save(path, "WEBP", quality=quality, method=6, **kw)
-            else:
-                im.save(path, "AVIF", quality=avif_quality(quality), speed=6, **kw)
+            try:
+                if ext == "webp":
+                    im.save(tmp, "WEBP", quality=quality, method=6, **kw)
+                else:
+                    im.save(tmp, "AVIF", quality=avif_quality(quality), speed=6, **kw)
+                os.replace(tmp, path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            written.append(path)
             outputs.append((ext, path, path.stat().st_size))
         return Result("done", outputs)
     except Exception as e:  # report per file, keep the batch going
-        return Result("error", message=f"{type(e).__name__}: {e}")
+        for p in written:  # all or nothing: don't leave half of a file's outputs behind
+            p.unlink(missing_ok=True)
+        return Result("error", message=f"{type(e).__name__}: {e} (no files written)")
 
 
 # ---------------------------------------------------------------- GUI
@@ -317,6 +386,7 @@ def run_gui() -> None:
             self.resizable(False, False)
             self.v_path = tk.StringVar(value=app.settings["magick_path"])
             self.v_threads = tk.IntVar(value=app.settings["threads"])
+            self.v_over = tk.BooleanVar(value=app.settings["overwrite"])
             f = ttk.Frame(self, padding=12)
             f.grid()
             ttk.Label(f, text="ImageMagick (optional – only needed for HEIC, PSD, …):").grid(
@@ -326,11 +396,21 @@ def run_gui() -> None:
             self.lbl = ttk.Label(f, text="", foreground="#555")
             self.lbl.grid(row=2, column=0, columnspan=2, sticky="w")
             ttk.Button(f, text="Test", command=self.test).grid(row=2, column=2, padx=(6, 0))
-            ttk.Label(f, text="Parallel conversions:").grid(row=3, column=0, sticky="w", pady=(10, 0))
+            bundled = find_bundled_magick()
+            if bundled and not self.v_path.get().strip():
+                ttk.Label(f, text="Found next to the program:", foreground="#555").grid(
+                    row=3, column=0, sticky="w", pady=(4, 0))
+                ttk.Button(f, text="Use it", command=lambda: (self.v_path.set(bundled), self.test())).grid(
+                    row=3, column=2, padx=(6, 0), pady=(4, 0))
+                ttk.Label(f, text=bundled, foreground="#555").grid(row=4, column=0, columnspan=3, sticky="w")
+            ttk.Label(f, text="Parallel conversions:").grid(row=5, column=0, sticky="w", pady=(10, 0))
             ttk.Spinbox(f, from_=1, to=16, width=4, textvariable=self.v_threads).grid(
-                row=3, column=1, sticky="w", pady=(10, 0))
+                row=5, column=1, sticky="w", pady=(10, 0))
+            ttk.Checkbutton(f, text="Overwrite existing files in the output folder "
+                                    "(otherwise a number is added: name-1.webp)",
+                            variable=self.v_over).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
             bt = ttk.Frame(f)
-            bt.grid(row=4, column=0, columnspan=3, sticky="e", pady=(14, 0))
+            bt.grid(row=7, column=0, columnspan=3, sticky="e", pady=(14, 0))
             ttk.Button(bt, text="Save", command=self.save).pack(side="left", padx=4)
             ttk.Button(bt, text="Cancel", command=self.destroy).pack(side="left")
             self.test(quiet=True)
@@ -346,7 +426,8 @@ def run_gui() -> None:
         def test(self, quiet=False):
             m = find_magick(self.v_path.get().strip())
             if not m:
-                self.lbl.config(text="Not found – not required for JPG/PNG/WebP/AVIF/TIFF/BMP/GIF.")
+                self.lbl.config(text="Not found – not required for JPG/PNG/WebP/AVIF/TIFF/BMP/GIF."
+                                if not self.v_path.get().strip() else "That file does not exist.")
                 return
             try:
                 out = _run_magick([m, "-version"]).stdout.splitlines()[0]
@@ -356,11 +437,13 @@ def run_gui() -> None:
 
         def save(self):
             self.app.settings["magick_path"] = self.v_path.get().strip()
+            self.app.settings["overwrite"] = bool(self.v_over.get())
             try:
                 self.app.settings["threads"] = max(1, min(16, int(self.v_threads.get())))
             except (tk.TclError, ValueError):
                 pass
             save_settings(self.app.settings)
+            self.app.reprobe_errors()  # rows that failed only for lack of ImageMagick get another try
             self.destroy()
 
     class App(tk.Tk):
@@ -433,6 +516,7 @@ def run_gui() -> None:
             self.tree.tag_configure("skip", foreground="#777")
             self.tree.tag_configure("error", foreground="#b00020")
             self.tree.tag_configure("done", foreground="#0a7a2f")
+            self.tree.tag_configure("warn", foreground="#b35c00")
             vs = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
             self.tree.configure(yscrollcommand=vs.set)
             self.tree.grid(row=0, column=0, sticky="nsew")
@@ -552,13 +636,30 @@ def run_gui() -> None:
                     continue
                 src = probe(key, magick)
                 self.sources[key] = src
-                dims = f"{src.width} × {src.height}" if src.width else "–"
-                typ = (src.fmt or "?").replace("JPEG", "JPG")
-                self.tree.insert("", "end", iid=key, text=src.path.name, values=(dims, typ, "", ""))
+                self.tree.insert("", "end", iid=key, text=src.path.name, values=(*self._dims_type(src), "", ""))
                 added += 1
             self.refresh_plans()
             self.status.config(text=f"{len(self.sources)} image(s) in list.")
             return added
+
+        @staticmethod
+        def _dims_type(src: Source) -> tuple[str, str]:
+            dims = f"{src.width} × {src.height}" if src.width else "–"
+            return dims, (src.fmt or "?").replace("JPEG", "JPG")
+
+        def reprobe_errors(self):
+            """Look again at rows that failed (e.g. 'Needs ImageMagick' before it was configured)."""
+            if self.running:
+                return
+            magick = self.magick()
+            for iid, old in list(self.sources.items()):
+                if old.error:
+                    new = probe(old.path, magick)
+                    self.sources[iid] = new
+                    dims, typ = self._dims_type(new)
+                    self.tree.set(iid, "dims", dims)
+                    self.tree.set(iid, "type", typ)
+            self.refresh_plans()
 
         def add_files(self):
             exts = " ".join(f"*{e}" for e in sorted(NATIVE_EXTS | (MAGICK_EXTS if self.magick() else set())))
@@ -627,21 +728,37 @@ def run_gui() -> None:
             self.btn.config(text="Cancel")
             self.status.config(text=f"Converting 0 / {self.total}…")
             self.stats = {"done": 0, "skipped": 0, "error": 0, "cancelled": 0}
-            threading.Thread(target=self._worker, args=(jobs, outdir, quality, magick), daemon=True).start()
+            self.pending = {iid for iid, _, _ in jobs}
+            self.fatal = ""
+            self.worker = threading.Thread(
+                target=self._worker, daemon=True,
+                args=(jobs, outdir, quality, magick, list(self.sources), self.settings["overwrite"],
+                      self.settings["threads"]))
+            self.worker.start()
             self.after(100, self._poll)
 
-        def _worker(self, jobs, outdir, quality, magick):
-            claims = PathClaims()
+        def _worker(self, jobs, outdir, quality, magick, protected, overwrite, threads):
+            try:
+                # no file of the list may be overwritten, whatever the output folder is
+                claims = PathClaims(protected=protected, overwrite=overwrite)
 
-            def one(job):
-                iid, src, plan = job
-                od = Path(outdir) if outdir else src.path.parent / "output"
-                return iid, convert_file(src, plan, od, quality, claims, magick, self.cancel)
+                def one(job):
+                    iid, src, plan = job
+                    od = Path(outdir) if outdir else src.path.parent / "output"
+                    return convert_file(src, plan, od, quality, claims, magick, self.cancel)
 
-            with ThreadPoolExecutor(max_workers=self.settings["threads"]) as ex:
-                for fut in as_completed([ex.submit(one, j) for j in jobs]):
-                    self.q.put(fut.result())
-            self.q.put(None)
+                with ThreadPoolExecutor(max_workers=max(1, int(threads))) as ex:
+                    futures = {ex.submit(one, j): j[0] for j in jobs}
+                    for fut in as_completed(futures):
+                        try:
+                            res = fut.result()
+                        except Exception as e:  # never let one file stop the batch
+                            res = Result("error", message=f"{type(e).__name__}: {e}")
+                        self.q.put((futures[fut], res))
+            except Exception as e:
+                self.fatal = f"{type(e).__name__}: {e}"
+            finally:
+                self.q.put(None)  # always tell the window we are finished, or it would wait forever
 
         def _poll(self):
             finished = False
@@ -654,14 +771,21 @@ def run_gui() -> None:
                     iid, res = item
                     self.stats[res.status] += 1
                     self.done_count += 1
+                    self.pending.discard(iid)
                     if res.status == "done":
                         src = self.sources[iid]
                         txt = "  ·  ".join(f"{e.upper()} {fmt_size(sz)}" for e, _, sz in res.outputs)
                         best = min(sz for _, _, sz in res.outputs)
+                        tag = "done"
                         if src.size:
-                            txt += f"   (−{max(0, 100 - best * 100 // src.size)}% vs {fmt_size(src.size)})"
+                            change = (best - src.size) * 100 / src.size
+                            if best >= src.size:
+                                txt += f"   (+{change:.0f}% – LARGER than the {fmt_size(src.size)} source)"
+                                tag = "warn"
+                            else:
+                                txt += f"   (−{-change:.0f}% vs {fmt_size(src.size)})"
                         self.tree.set(iid, "result", txt)
-                        self.tree.item(iid, tags=("done",))
+                        self.tree.item(iid, tags=(tag,))
                     else:
                         self.tree.set(iid, "result", res.message)
                         self.tree.item(iid, tags=("error" if res.status == "error" else "skip",))
@@ -672,10 +796,14 @@ def run_gui() -> None:
             if finished:
                 self.running = False
                 self.btn.config(text="Convert", state="normal")
+                for iid in self.pending:  # only left over if the worker itself failed
+                    self.tree.set(iid, "result", "not processed")
+                    self.tree.item(iid, tags=("error",))
                 st = self.stats
                 self.status.config(
                     text=f"Finished: {st['done']} converted, {st['error']} failed"
-                         + (f", {st['cancelled']} cancelled" if st["cancelled"] else "") + ".")
+                         + (f", {st['cancelled']} cancelled" if st["cancelled"] else "") + "."
+                         + (f" Stopped early: {self.fatal}" if self.fatal else ""))
             else:
                 self.after(100, self._poll)
 
@@ -686,6 +814,11 @@ def run_gui() -> None:
                 f"{APP_NAME} {APP_VERSION}\n{APP_LONG_NAME}\n\n{COPYRIGHT}\n\nConverts images to WebP and AVIF for the web.")
 
         def on_close(self):
+            if self.running:
+                if not messagebox.askyesno(APP_NAME, "A conversion is still running. Stop it and quit?"):
+                    return
+                self.cancel.set()
+                self.worker.join(timeout=20)  # files being written finish cleanly, the rest are skipped
             s = self.settings
             s.update(webp=self.v_webp.get(), avif=self.v_avif.get(), quality_choice=self.v_qc.get(),
                      preset=self.v_preset.get(), out_dir=self.v_out.get().strip())
