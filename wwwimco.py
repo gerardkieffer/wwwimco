@@ -9,7 +9,9 @@ optional fallback for formats Pillow cannot read (HEIC, PSD, ...).
 """
 from __future__ import annotations
 
+import io
 import json
+import math
 import os
 import queue
 import shutil
@@ -25,7 +27,7 @@ from PIL import Image, ImageOps
 
 APP_NAME = "wwwimco"
 APP_LONG_NAME = "World Wide Web Image Converter"
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.2.0"
 COPYRIGHT = "© Gérard Kieffer"
 
 # ---------------------------------------------------------------- configuration
@@ -48,23 +50,25 @@ QUALITY_STANDARD = 75
 QUALITY_HIGH = 80
 QUALITY_VERY_HIGH = 85
 
-# AVIF's "quality" number is not comparable to WebP's: the same number gives a much
-# bigger AVIF. The user-facing quality is the WebP scale; for AVIF it is mapped
-# through this table (piecewise linear) so the AVIF comes out about 10 % smaller than
-# the WebP at the same setting, on average. Calibrated at original size on two images,
-# a 1920x1080 graphic (PNG) and a 5184x3456 photo (JPEG), for WebP q55..95: the average
-# AVIF/WebP size ratio is 0.90-0.92. Images differ a lot: with these values the graphic's
-# AVIF is 1-15 % larger than its WebP, the photo's 18-34 % smaller.
-AVIF_QUALITY_MAP = [(0, 0), (55, 51), (60, 53), (65, 54), (70, 55), (75, 58), (80, 65),
-                    (85, 73), (90, 83), (95, 93), (100, 100)]
-
-
-def avif_quality(q: int) -> int:
-    pts = AVIF_QUALITY_MAP
-    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
-        if q <= x1:
-            return round(y0 + (y1 - y0) * (q - x0) / (x1 - x0))
-    return pts[-1][1]
+# AVIF quality. The number the user picks is the WebP quality. AVIF's quality scale does
+# not line up with WebP's, and how far apart they are depends on the image: a smooth, hazy
+# photo needs a much lower AVIF number than a detailed one to match its WebP, a flat
+# graphic a higher one. So by default ("match") the AVIF quality is searched for every
+# output: at most AVIF_MATCH_TRIES encodes, aiming at an AVIF AVIF_MATCH_RANGE times the
+# size of the WebP of the same width. The first try uses quality - AVIF_FIRST_OFFSET, the
+# second corrects it assuming ln(AVIF size) changes by
+#   AVIF_SIZE_SLOPE + AVIF_SLOPE_GROWTH * |ln(first AVIF / WebP)|   per quality point
+# (images whose first try is far off turned out to have steeper curves). The real slope
+# varies 0.01-0.1 between images, so the range is not always reached; then the closest
+# try is kept. Constants chosen by simulation on measured curves, see CLAUDE.md.
+# "simple" mode uses the same number for both formats.
+AVIF_MODES = ("match", "simple")
+AVIF_MATCH_RANGE = (0.90, 1.00)   # wanted AVIF size / WebP size
+AVIF_MATCH_AIM = 0.95             # what the second try aims at
+AVIF_MATCH_TRIES = 2
+AVIF_FIRST_OFFSET = 8
+AVIF_SIZE_SLOPE = 0.03
+AVIF_SLOPE_GROWTH = 0.02
 
 
 MODERN_FORMATS = {"WEBP": "webp", "AVIF": "avif"}  # PIL format name -> extension
@@ -134,6 +138,7 @@ DEFAULT_SETTINGS = {
     "custom_width": 1000,
     "suffix": False,           # add the width to output names: photo-1200.webp
     "out_dir": "",
+    "avif_mode": "match",      # match (AVIF quality searched per image) | simple (same number)
 }
 
 
@@ -163,6 +168,8 @@ def load_settings() -> dict:
             s[key] = DEFAULT_SETTINGS[key]
     if s["quality_choice"] not in ("standard", "high", "very", "custom"):
         s["quality_choice"] = DEFAULT_SETTINGS["quality_choice"]
+    if s["avif_mode"] not in AVIF_MODES:
+        s["avif_mode"] = DEFAULT_SETTINGS["avif_mode"]
     for key in ("webp", "avif", "suffix"):
         s[key] = bool(s[key])
     if not isinstance(s["sizes"], list):
@@ -217,6 +224,7 @@ class Result:
     status: str            # "done" | "skipped" | "error" | "cancelled"
     outputs: list[tuple[str, Path, int, int]] = field(default_factory=list)  # (ext, path, bytes, width)
     message: str = ""
+    avif_quality: dict[int, int] = field(default_factory=dict)  # width -> AVIF quality used
 
 
 def probe(path: str | Path, magick: str = "") -> Source:
@@ -431,8 +439,62 @@ class _Cancelled(Exception):
     pass
 
 
+def _check_cancel(cancel: threading.Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise _Cancelled()
+
+
+def _encode(im: Image.Image, ext: str, quality: int, kw: dict) -> bytes:
+    b = io.BytesIO()
+    if ext == "webp":
+        im.save(b, "WEBP", quality=quality, method=6, **kw)
+    else:
+        im.save(b, "AVIF", quality=quality, speed=6, **kw)
+    return b.getvalue()
+
+
+def _clamp_quality(q: float) -> int:
+    return max(0, min(100, round(q)))
+
+
+def match_avif(im: Image.Image, webp_size: int, quality: int, kw: dict,
+               cancel: threading.Event | None = None) -> tuple[bytes, int]:
+    """Encode `im` as AVIF with a quality chosen so the file is AVIF_MATCH_RANGE times
+    `webp_size` (the WebP of the same image at `quality`). At most AVIF_MATCH_TRIES encodes.
+    Returns (AVIF data, AVIF quality). If no try is in the range, the closest is kept
+    (then the smaller file, then the higher quality); within the range, the highest quality."""
+    lo, hi = AVIF_MATCH_RANGE
+
+    def miss(size: int) -> float:  # how far outside the range, as a log ratio; 0 = inside
+        r = size / webp_size
+        return 0.0 if lo <= r <= hi else min(abs(math.log(r / lo)), abs(math.log(r / hi)))
+
+    tries: list[tuple[int, bytes]] = []
+    q = _clamp_quality(quality - AVIF_FIRST_OFFSET)
+    while True:
+        _check_cancel(cancel)
+        data = _encode(im, "avif", q, kw)
+        tries.append((q, data))
+        if miss(len(data)) == 0 or len(tries) >= AVIF_MATCH_TRIES:
+            break
+        off = math.log(len(data) / webp_size)
+        nq = _clamp_quality(q + (math.log(AVIF_MATCH_AIM) - off) / (AVIF_SIZE_SLOPE + AVIF_SLOPE_GROWTH * abs(off)))
+        if nq == q:  # the estimate rounds to the same number: move one step the right way
+            nq = _clamp_quality(q + (1 if len(data) < lo * webp_size else -1))
+        if nq == q:  # already at 0 or 100
+            break
+        q = nq
+    inside = [t for t in tries if miss(len(t[1])) == 0]
+    q, data = (max(inside, key=lambda t: t[0]) if inside
+               else min(tries, key=lambda t: (miss(len(t[1])), len(t[1]), -t[0])))
+    return data, q
+
+
 def convert_file(src: Source, plan: Plan, outdir: Path, quality: int, claims: PathClaims,
-                 magick: str = "", cancel: threading.Event | None = None) -> Result:
+                 magick: str = "", cancel: threading.Event | None = None,
+                 avif_mode: str = "match") -> Result:
+    """Write every size and format of one image. `quality` is the WebP quality; the AVIF
+    quality is searched per size (avif_mode "match", see match_avif) or the same ("simple")."""
     if cancel is not None and cancel.is_set():
         return Result("cancelled", message="Cancelled")
     if plan.action != "convert":
@@ -441,6 +503,7 @@ def convert_file(src: Source, plan: Plan, outdir: Path, quality: int, claims: Pa
     # of this image succeeded are they put into place (_commit, which rolls back on failure).
     # So a failure or a cancel leaves no partial files and keeps the files it would replace.
     staged: list[tuple[Path, Path, str, int]] = []   # (tmp, final path, ext, width)
+    avif_q: dict[int, int] = {}
     try:
         im, icc = _load(src, magick)
         # decided on the image as actually loaded (after EXIF rotation), never enlarged
@@ -449,20 +512,29 @@ def convert_file(src: Source, plan: Plan, outdir: Path, quality: int, claims: Pa
             return Result("skipped", message=f"{src.fmt} – already web format, nothing to resize")
         outdir.mkdir(parents=True, exist_ok=True)
         kw = {"icc_profile": icc} if icc else {}
+        match = avif_mode != "simple"
         for w in widths:
+            _check_cancel(cancel)
             v = im if w == im.width else im.resize((w, max(1, round(im.height * w / im.width))), Image.LANCZOS)
+            data: dict[str, bytes] = {}
+            # in "match" mode the WebP is also the size the AVIF aims at, even when not written
+            if "webp" in plan.outputs or ("avif" in plan.outputs and match):
+                data["webp"] = _encode(v, "webp", quality, kw)
+            if "avif" in plan.outputs:
+                _check_cancel(cancel)
+                if match:
+                    data["avif"], avif_q[w] = match_avif(v, len(data["webp"]), quality, kw, cancel)
+                else:
+                    data["avif"], avif_q[w] = _encode(v, "avif", quality, kw), quality
             for ext in plan.outputs:
-                if cancel is not None and cancel.is_set():
-                    raise _Cancelled()
+                _check_cancel(cancel)
                 path = claims.claim(outdir, output_stem(src, w, plan.suffix), ext, src.path)
                 tmp = path.with_name(f".{path.name}.part")
                 staged.append((tmp, path, ext, w))
-                if ext == "webp":
-                    v.save(tmp, "WEBP", quality=quality, method=6, **kw)
-                else:
-                    v.save(tmp, "AVIF", quality=avif_quality(quality), speed=6, **kw)
+                tmp.write_bytes(data[ext])
         _commit([(tmp, path) for tmp, path, _, _ in staged])
-        return Result("done", [(ext, path, path.stat().st_size, w) for _, path, ext, w in staged])
+        return Result("done", [(ext, path, path.stat().st_size, w) for _, path, ext, w in staged],
+                      avif_quality=avif_q)
     except BaseException as e:  # report per file, keep the batch going
         for tmp, _, _, _ in staged:
             tmp.unlink(missing_ok=True)
@@ -615,8 +687,18 @@ def run_gui() -> None:
             ttk.Label(f, text="Parallel conversions:").grid(row=5, column=0, sticky="w", pady=(10, 0))
             ttk.Spinbox(f, from_=1, to=16, width=4, textvariable=self.v_threads).grid(
                 row=5, column=1, sticky="w", pady=(10, 0))
+            self.v_avif_mode = tk.StringVar(value=app.settings["avif_mode"])
+            ttk.Label(f, text="AVIF quality (the quality setting is the WebP quality):").grid(
+                row=6, column=0, columnspan=3, sticky="w", pady=(10, 0))
+            ttk.Radiobutton(f, text="Match WebP – AVIF quality chosen per image so the AVIF is 0–10 % "
+                                    "smaller than the WebP\n(up to 2 AVIF encodes per size: slower)",
+                            value="match", variable=self.v_avif_mode).grid(
+                row=7, column=0, columnspan=3, sticky="w", padx=(12, 0), pady=(2, 0))
+            ttk.Radiobutton(f, text="Simple – the same quality number for WebP and AVIF",
+                            value="simple", variable=self.v_avif_mode).grid(
+                row=8, column=0, columnspan=3, sticky="w", padx=(12, 0), pady=(2, 0))
             bt = ttk.Frame(f)
-            bt.grid(row=7, column=0, columnspan=3, sticky="e", pady=(14, 0))
+            bt.grid(row=9, column=0, columnspan=3, sticky="e", pady=(14, 0))
             ttk.Button(bt, text="Save", command=self.save).pack(side="left", padx=4)
             ttk.Button(bt, text="Cancel", command=self.destroy).pack(side="left")
             self.test(quiet=True)
@@ -647,6 +729,9 @@ def run_gui() -> None:
                 self.app.settings["threads"] = max(1, min(16, int(self.v_threads.get())))
             except (tk.TclError, ValueError):
                 pass
+            if self.v_avif_mode.get() in AVIF_MODES:
+                self.app.settings["avif_mode"] = self.v_avif_mode.get()
+            self.app.show_avif_mode()
             save_settings(self.app.settings)
             self.app.reprobe_errors()  # rows that failed only for lack of ImageMagick get another try
             self.destroy()
@@ -844,6 +929,9 @@ def run_gui() -> None:
             ttk.Radiobutton(f2, text="Custom", value="custom", variable=self.v_qc).pack(side="left")
             self.sp_q = ttk.Spinbox(f2, from_=1, to=100, width=4, textvariable=self.v_qcustom)
             self.sp_q.pack(side="left", padx=4)
+            self.lbl_avif_mode = ttk.Label(f2, text="", foreground="#666")
+            self.lbl_avif_mode.pack(side="left", padx=8)
+            self.show_avif_mode()
 
             ttk.Label(opt, text="Sizes").grid(row=2, column=0, sticky="w")
             f3 = ttk.Frame(opt)
@@ -927,6 +1015,11 @@ def run_gui() -> None:
                 return max(1, min(100, int(self.v_qcustom.get())))
             except ValueError:
                 return QUALITY_HIGH
+
+        def show_avif_mode(self):
+            simple = self.settings["avif_mode"] == "simple"
+            self.lbl_avif_mode.config(text="AVIF: same number (simple mode)" if simple
+                                      else "AVIF: matched to 0–10 % below the WebP")
 
         def formats(self) -> list[str]:
             return [e for e, v in (("webp", self.v_webp), ("avif", self.v_avif)) if v.get()]
@@ -1098,11 +1191,12 @@ def run_gui() -> None:
             self.fatal = ""
             self.worker = threading.Thread(
                 target=self._worker, daemon=True,
-                args=(jobs, quality, magick, protected, conflicts, self.settings["threads"]))
+                args=(jobs, quality, magick, protected, conflicts, self.settings["threads"],
+                      self.settings["avif_mode"]))
             self.worker.start()
             self.after(100, self._poll)
 
-        def _worker(self, jobs, quality, magick, protected, approved, threads):
+        def _worker(self, jobs, quality, magick, protected, approved, threads, avif_mode):
             try:
                 # no file of the list may be overwritten, whatever the output folder is; other
                 # existing files only if approved above (anything new since then gets a number)
@@ -1111,7 +1205,7 @@ def run_gui() -> None:
 
                 def one(job):
                     iid, src, plan, od = job
-                    return convert_file(src, plan, od, quality, claims, magick, self.cancel)
+                    return convert_file(src, plan, od, quality, claims, magick, self.cancel, avif_mode)
 
                 with ThreadPoolExecutor(max_workers=max(1, int(threads))) as ex:
                     futures = {ex.submit(one, j): j[0] for j in jobs}
@@ -1147,7 +1241,10 @@ def run_gui() -> None:
                         src = self.sources[iid]
                         widths = list(dict.fromkeys(w for *_, w in res.outputs))
                         if len(widths) == 1:
-                            txt = "  ·  ".join(f"{e.upper()} {fmt_size(sz)}" for e, _, sz, _ in res.outputs)
+                            txt = "  ·  ".join(
+                                f"{e.upper()} {fmt_size(sz)}"
+                                + (f" (q{res.avif_quality[w]})" if e == "avif" and w in res.avif_quality else "")
+                                for e, _, sz, w in res.outputs)
                         else:
                             total = sum(sz for _, _, sz, _ in res.outputs)
                             txt = (f"{len(res.outputs)} files, {'/'.join(map(str, widths))} px, "
@@ -1228,10 +1325,14 @@ def selftest(report: str) -> int:
         Image.effect_noise((1600, 1000), 50).convert("RGB").save(d / "t.png")
         src = probe(d / "t.png")
         plan = make_plan(src, ["webp", "avif"], [1200, 800], suffix=True)
-        res = convert_file(src, plan, d / "o", QUALITY_HIGH, PathClaims())
+        res = convert_file(src, plan, d / "o", QUALITY_HIGH, PathClaims())  # AVIF matched to WebP
+        simple = convert_file(src, plan, d / "s", QUALITY_HIGH, PathClaims(), avif_mode="simple")
         ok = (res.status == "done" and len(res.outputs) == 4
-              and all(Image.open(p).width == w and p.stem.endswith(f"-{w}") for _, p, _, w in res.outputs))
-        msg = f"{'OK' if ok else 'FAIL'} {res.status} {[(p.name, s) for _, p, s, _ in res.outputs]} {res.message}"
+              and all(Image.open(p).width == w and p.stem.endswith(f"-{w}") for _, p, _, w in res.outputs)
+              and sorted(res.avif_quality) == [800, 1200]
+              and simple.status == "done" and simple.avif_quality == {1200: QUALITY_HIGH, 800: QUALITY_HIGH})
+        msg = (f"{'OK' if ok else 'FAIL'} {res.status} {[(p.name, s) for _, p, s, _ in res.outputs]} "
+               f"AVIF quality {res.avif_quality}, simple {simple.status} {res.message}{simple.message}")
         shutil.rmtree(d, ignore_errors=True)
     except Exception as e:
         ok, msg = False, f"FAIL {type(e).__name__}: {e}"
