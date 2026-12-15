@@ -27,5 +27,8 @@ Rules
 
 Settings are stored in `%APPDATA%\wwwimco\settings.json`.
 
+## License
+MIT – see [LICENSE](LICENSE). Uses [Pillow](https://python-pillow.org/) (HPND license).
+
 ## Change presets
 Edit the `PRESETS` list and `QUALITY_HIGH` / `QUALITY_VERY_HIGH` at the top of `wwwimco.py`, then rebuild.
