@@ -25,7 +25,7 @@ from PIL import Image, ImageOps
 
 APP_NAME = "wwwimco"
 APP_LONG_NAME = "World Wide Web Image Converter"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.1.2"
 COPYRIGHT = "© Gérard Kieffer"
 
 # ---------------------------------------------------------------- configuration
@@ -414,6 +414,19 @@ def _load(src: Source, magick: str):
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def avif_vs_webp(outputs) -> float | None:
+    """How much larger (in %) the AVIF is than the WebP of the same width, for the largest
+    width where it is larger; None if the AVIF is never larger (or not both were made)."""
+    by = {}
+    for ext, _, size, width in outputs:
+        by.setdefault(width, {})[ext] = size
+    worse = [w for w, f in by.items() if "webp" in f and "avif" in f and f["avif"] > f["webp"]]
+    if not worse:
+        return None
+    f = by[max(worse)]
+    return (f["avif"] - f["webp"]) * 100 / f["webp"]
+
+
 class _Cancelled(Exception):
     pass
 
@@ -493,6 +506,74 @@ def _commit(pairs: list[tuple[Path, Path]]) -> None:
         raise
     for _, bak in backups:
         bak.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- drag and drop (Windows)
+def enable_file_drop(win, on_drop) -> bool:
+    """Accept files and folders dropped from Explorer onto the Tk window `win`.
+
+    Uses the Windows file-drop API (DragAcceptFiles / WM_DROPFILES) by chaining the
+    window's message procedure; tkinter has no drop support of its own. `on_drop` gets
+    the list of dropped paths. It is called inside the window procedure, so it must
+    not touch Tk - e.g. pass queue.put and poll the queue. False if not available."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        # private handles: the signatures set below must not change ctypes.windll for other code
+        user32, shell32 = ctypes.WinDLL("user32"), ctypes.WinDLL("shell32")
+        LRESULT = ctypes.c_ssize_t
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        user32.GetParent.restype = wintypes.HWND
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        user32.CallWindowProcW.restype = LRESULT
+        user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT,
+                                           wintypes.WPARAM, wintypes.LPARAM]
+        shell32.DragQueryFileW.restype = wintypes.UINT
+        shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_wchar_p, wintypes.UINT]
+        shell32.DragFinish.argtypes = [ctypes.c_void_p]
+        shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+        user32.ChangeWindowMessageFilterEx.restype = wintypes.BOOL
+        user32.ChangeWindowMessageFilterEx.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.DWORD, ctypes.c_void_p]
+        WM_DROPFILES, GWLP_WNDPROC = 0x0233, -4
+
+        win.update_idletasks()
+        hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()  # the top-level frame window
+        old_proc = None
+
+        def proc(h, msg, wparam, lparam):
+            if msg == WM_DROPFILES:
+                paths = []
+                try:
+                    for i in range(shell32.DragQueryFileW(wparam, 0xFFFFFFFF, None, 0)):
+                        n = shell32.DragQueryFileW(wparam, i, None, 0)
+                        buf = ctypes.create_unicode_buffer(n + 1)
+                        shell32.DragQueryFileW(wparam, i, buf, n + 1)
+                        paths.append(buf.value)
+                    on_drop(paths)
+                except Exception:
+                    pass
+                finally:
+                    shell32.DragFinish(wparam)
+                return 0
+            return user32.CallWindowProcW(old_proc, h, msg, wparam, lparam)
+
+        win._file_drop_proc = WNDPROC(proc)  # must stay referenced while the window lives
+        old_proc = user32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ctypes.cast(win._file_drop_proc, ctypes.c_void_p))
+        if not old_proc:
+            return False
+        try:  # also allow drops from a normal Explorer when this program runs as administrator
+            for m in (WM_DROPFILES, 0x004A, 0x0049):  # + WM_COPYDATA, WM_COPYGLOBALDATA
+                user32.ChangeWindowMessageFilterEx(hwnd, m, 1, None)
+        except Exception:
+            pass
+        shell32.DragAcceptFiles(hwnd, True)
+        return True
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------- GUI
@@ -623,16 +704,57 @@ def run_gui() -> None:
             self.closed = False
             self.done_count = 0
             self.total = 0
+            self.drops: queue.Queue = queue.Queue()
             self._build()
             self.protocol("WM_DELETE_WINDOW", self.on_close)
-            self._fit_window()
+            if enable_file_drop(self, self.drops.put):
+                self.lbl_drop.config(text="or drag image files / folders onto this window")
+                self.empty_text = "Add or drop images to begin."
+                self.status.config(text=self.empty_text)
+                self.after(150, self._drop_poll)
+            self._fit_window()  # after the drop hint is set, so its width is counted
+
+        def _drop_poll(self):
+            # dropped paths are queued by the window procedure and added from here
+            if self.grab_current() is None:  # not while a dialog (Settings, overwrite question) is open
+                try:
+                    while True:
+                        self.add_dropped(self.drops.get_nowait())
+                except queue.Empty:
+                    pass
+            self.after(150, self._drop_poll)
+
+        def add_dropped(self, paths):
+            # ImageMagick formats are always taken: without ImageMagick their row says how to enable it
+            ok = NATIVE_EXTS | MAGICK_EXTS
+            files, ignored, bad_dirs = [], 0, 0
+            for p in map(Path, paths):
+                if p.is_dir():
+                    try:
+                        files += sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() in ok)
+                    except OSError:
+                        bad_dirs += 1
+                elif p.suffix.lower() in ok:
+                    files.append(p)
+                else:
+                    ignored += 1
+            added = self.add_paths(files) if files else 0
+            msg = f"{len(self.sources)} image(s) in list."
+            if not added:
+                msg = "No new images in what was dropped. " + msg
+            if ignored:
+                msg += f" {ignored} dropped item(s) skipped (not a supported image)."
+            if bad_dirs:
+                msg += f" {bad_dirs} folder(s) could not be opened."
+            self.status.config(text=msg)
+            return added
 
         def _fit_window(self):
             """Make the window wide enough for the option rows; at 150 % display scaling the
             text grows but the default pixel size does not."""
             self.update_idletasks()
             sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-            need_w = self.opt.winfo_reqwidth() + 40
+            need_w = max(self.opt.winfo_reqwidth(), self.bar.winfo_reqwidth()) + 40
             w = min(max(960, need_w, self.winfo_reqwidth()), sw - 40)
             h = min(max(640, self.winfo_reqheight()), sh - 80)
             self.geometry(f"{w}x{h}")
@@ -666,12 +788,14 @@ def run_gui() -> None:
             root.columnconfigure(0, weight=1)
             root.rowconfigure(1, weight=1)
 
-            bar = ttk.Frame(root)
+            bar = self.bar = ttk.Frame(root)
             bar.grid(row=0, column=0, sticky="we", pady=(0, 6))
             ttk.Button(bar, text="Add files…", command=self.add_files).pack(side="left")
             ttk.Button(bar, text="Add folder…", command=self.add_folder).pack(side="left", padx=6)
             ttk.Button(bar, text="Remove", command=self.remove_selected).pack(side="left")
             ttk.Button(bar, text="Clear", command=self.clear).pack(side="left", padx=6)
+            self.lbl_drop = ttk.Label(bar, text="", foreground="#666")
+            self.lbl_drop.pack(side="left", padx=8)
 
             tf = ttk.Frame(root)
             tf.grid(row=1, column=0, sticky="nsew")
@@ -758,7 +882,8 @@ def run_gui() -> None:
             self.btn.grid(row=0, column=0)
             self.prog = ttk.Progressbar(bot, mode="determinate")
             self.prog.grid(row=0, column=1, sticky="we", padx=10)
-            self.status = ttk.Label(root, text="Add images to begin.")
+            self.empty_text = "Add images to begin."
+            self.status = ttk.Label(root, text=self.empty_text)
             self.status.grid(row=4, column=0, sticky="w", pady=(6, 0))
 
             for v in (self.v_webp, self.v_avif, self.v_width, self.v_qc, *self.v_sizes.values()):
@@ -818,11 +943,13 @@ def run_gui() -> None:
             self.lbl_suffix.config(text="– always added when several sizes are ticked" if several else "")
             self.refresh_plans()
 
-        def refresh_plans(self):
+        def refresh_plans(self, only=None):
             if self.running:
                 return
             tw, fm = self.target_sizes(), self.formats()
             for iid, src in self.sources.items():
+                if only is not None and iid not in only:
+                    continue
                 plan = make_plan(src, fm, tw)
                 self.tree.set(iid, "plan", plan.note)
                 tag = {"skip": "skip", "error": "error"}.get(plan.action, "")
@@ -886,11 +1013,14 @@ def run_gui() -> None:
             if paths:
                 self.add_paths(paths)
 
+        def image_exts(self) -> set[str]:
+            return NATIVE_EXTS | (MAGICK_EXTS if self.magick() else set())
+
         def add_folder(self):
             d = filedialog.askdirectory(title="Select a folder of images")
             if not d:
                 return
-            ok = NATIVE_EXTS | (MAGICK_EXTS if self.magick() else set())
+            ok = self.image_exts()
             files = sorted(p for p in Path(d).iterdir() if p.is_file() and p.suffix.lower() in ok)
             if not self.add_paths(files):
                 messagebox.showinfo(APP_NAME, "No new images found in that folder.")
@@ -908,7 +1038,7 @@ def run_gui() -> None:
             self.sources.clear()
             self.tree.delete(*self.tree.get_children())
             self.prog["value"] = 0
-            self.status.config(text="Add images to begin.")
+            self.status.config(text=self.empty_text)
 
         def browse_out(self):
             d = filedialog.askdirectory(title="Output folder")
@@ -964,6 +1094,7 @@ def run_gui() -> None:
             self.status.config(text=f"Converting 0 / {self.total}…")
             self.stats = {"done": 0, "skipped": 0, "error": 0, "cancelled": 0}
             self.pending = {iid for iid, *_ in jobs}
+            self.batch = set(self.sources)  # rows present when the batch started
             self.fatal = ""
             self.worker = threading.Thread(
                 target=self._worker, daemon=True,
@@ -1031,6 +1162,11 @@ def run_gui() -> None:
                                 tag = "warn"
                             else:
                                 txt += f"   (−{-change:.0f}% vs {fmt_size(src.size)})"
+                        avif_big = avif_vs_webp(res.outputs)
+                        if avif_big is not None:
+                            txt += f"   · AVIF {avif_big:+.0f}% vs WebP"
+                            if tag == "done":
+                                tag = "warn"
                         self.tree.set(iid, "result", txt)
                         self.tree.item(iid, tags=(tag,))
                     else:
@@ -1043,6 +1179,8 @@ def run_gui() -> None:
             if finished:
                 self.running = False
                 self.btn.config(text="Convert", state="normal")
+                # rows added while converting got no plan yet (results of this batch keep theirs)
+                self.refresh_plans(only=set(self.sources) - self.batch)
                 for iid in self.pending:  # only left over if the worker itself failed
                     self.tree.set(iid, "result", "not processed")
                     self.tree.item(iid, tags=("error",))

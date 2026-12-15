@@ -9,7 +9,7 @@ Converts images to **WebP** and **AVIF** for web sites. Batch, optional resize, 
 - The EXE is self-contained: WebP and AVIF encoding are built in (Pillow). Nothing else to install.
 
 ## Use
-1. **Add files / Add folder** (Delete key or *Remove* drops rows).
+1. **Add files / Add folder**, or **drag files and folders from Explorer** onto the window (a folder adds the images directly in it; other files are skipped; HEIC/PSD etc. are listed and need ImageMagick). Delete key or *Remove* takes rows out of the list.
 2. Pick formats (WebP, AVIF), quality (Standard 75 / High 80 / Very high 85 / Custom) and one or **several sizes**:
    Original, Featured image 1200 px, Full article 800 px, Full page 1920 px, Custom width.
    Every ticked size is written in one run.
@@ -20,7 +20,7 @@ Converts images to **WebP** and **AVIF** for web sites. Batch, optional resize, 
 4. **Convert**. Results go to an `output` folder next to each image, or to the folder you choose.
 
 Rules
-- The quality number is on the WebP scale. For AVIF it is mapped (`AVIF_QUALITY_MAP` in `wwwimco.py`, e.g. 70→55, 75→58, 80→65, 85→73, 90→83) so the AVIF comes out roughly 10 % smaller than the WebP for settings 60–90, **on average**. Calibrated on two images: a graphic (PNG), whose AVIF comes out 1–15 % larger than its WebP, and a photo (JPEG), whose AVIF comes out 18–34 % smaller. Photos generally gain more from AVIF than flat graphics.
+- The quality number is on the WebP scale. For AVIF it is mapped (`AVIF_QUALITY_MAP` in `wwwimco.py`, e.g. 70→55, 75→58, 80→65, 85→73, 90→83) so the AVIF comes out roughly 10 % smaller than the WebP for settings 60–90, **on average**. Calibrated on two images: a graphic (PNG), whose AVIF comes out 1–15 % larger than its WebP, and a photo (JPEG), whose AVIF comes out 18–34 % smaller. Photos generally gain more from AVIF than flat graphics. When an image's AVIF comes out larger than its WebP, the row turns orange and shows `AVIF +N% vs WebP`.
 - Images are never enlarged: if an image is already smaller than a chosen width it is kept at its size (shown in the *Plan* column). Sizes that would give the same width are written once.
 - Files that are already WebP/AVIF are only resized (same format), to the ticked sizes that make them smaller; if none does, they are skipped.
 - Animated GIF/WebP/AVIF/PNG are skipped. Ordinary camera JPEGs (MPO) and multi-page TIFFs are converted (first page). EXIF rotation is applied (sizes and the resize target use the rotated image), the RGB colour profile and transparency are kept, other metadata is removed.
