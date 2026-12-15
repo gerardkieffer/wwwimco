@@ -10,7 +10,7 @@ Converts images to **WebP** and **AVIF** for web sites. Batch, optional resize, 
 
 ## Use
 1. **Add files / Add folder** (Delete key or *Remove* drops rows).
-2. Pick formats (WebP, AVIF), quality (High 80 / Very high 85 / Custom) and one or **several sizes**:
+2. Pick formats (WebP, AVIF), quality (Standard 75 / High 80 / Very high 85 / Custom) and one or **several sizes**:
    Original, Featured image 1200 px, Full article 800 px, Full page 1920 px, Custom width.
    Every ticked size is written in one run.
 3. *File names*: tick **Add the width to the name** to get `photo-1200.webp` instead of `photo.webp`.
@@ -20,7 +20,7 @@ Converts images to **WebP** and **AVIF** for web sites. Batch, optional resize, 
 4. **Convert**. Results go to an `output` folder next to each image, or to the folder you choose.
 
 Rules
-- The quality number is on the WebP scale. For AVIF it is mapped (`AVIF_QUALITY_MAP` in `wwwimco.py`, e.g. 70→50, 80→60, 90→78) so the AVIF comes out roughly 10 % smaller than the WebP for settings 60–90 (calibrated on one test image; other images vary).
+- The quality number is on the WebP scale. For AVIF it is mapped (`AVIF_QUALITY_MAP` in `wwwimco.py`, e.g. 70→55, 75→58, 80→65, 85→73, 90→83) so the AVIF comes out roughly 10 % smaller than the WebP for settings 60–90, **on average**. Calibrated on two images: a graphic (PNG), whose AVIF comes out 1–15 % larger than its WebP, and a photo (JPEG), whose AVIF comes out 18–34 % smaller. Photos generally gain more from AVIF than flat graphics.
 - Images are never enlarged: if an image is already smaller than a chosen width it is kept at its size (shown in the *Plan* column). Sizes that would give the same width are written once.
 - Files that are already WebP/AVIF are only resized (same format), to the ticked sizes that make them smaller; if none does, they are skipped.
 - Animated GIF/WebP/AVIF/PNG are skipped. Ordinary camera JPEGs (MPO) and multi-page TIFFs are converted (first page). EXIF rotation is applied (sizes and the resize target use the rotated image), the RGB colour profile and transparency are kept, other metadata is removed.
@@ -40,4 +40,4 @@ Settings, and the last used formats, quality, sizes and output folder, are store
 MIT – see [LICENSE](LICENSE). Uses [Pillow](https://python-pillow.org/) (HPND license).
 
 ## Change presets
-Edit the `PRESETS` list (key, label, width; the `"custom"` entry is optional) and `QUALITY_HIGH` / `QUALITY_VERY_HIGH` at the top of `wwwimco.py`, then rebuild.
+Edit the `PRESETS` list (key, label, width; the `"custom"` entry is optional) and `QUALITY_STANDARD` / `QUALITY_HIGH` / `QUALITY_VERY_HIGH` at the top of `wwwimco.py`, then rebuild.

@@ -25,7 +25,7 @@ from PIL import Image, ImageOps
 
 APP_NAME = "wwwimco"
 APP_LONG_NAME = "World Wide Web Image Converter"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 COPYRIGHT = "© Gérard Kieffer"
 
 # ---------------------------------------------------------------- configuration
@@ -44,16 +44,19 @@ CUSTOM_KEY = next((k for k, _, v in PRESETS if v == "custom"), None)  # None if 
 LEGACY_PRESETS = {"Original size (no resize)": "original", "Featured image – 1200 px wide": "featured",
                   "Full article width – 800 px wide": "article", "Full page width – 1920 px wide": "page",
                   "Custom width…": "custom"}
+QUALITY_STANDARD = 75
 QUALITY_HIGH = 80
 QUALITY_VERY_HIGH = 85
 
 # AVIF's "quality" number is not comparable to WebP's: the same number gives a much
 # bigger AVIF. The user-facing quality is the WebP scale; for AVIF it is mapped
 # through this table (piecewise linear) so the AVIF comes out about 10 % smaller than
-# the WebP at the same setting. Calibrated on a 1920x1080 test image for WebP q60..90
-# (AVIF measured at 0.88-0.89 x the WebP size); values outside 60..90 are extrapolated.
-AVIF_QUALITY_MAP = [(0, 0), (60, 47), (65, 49), (70, 50), (75, 54), (80, 60),
-                    (85, 67), (90, 78), (95, 87), (100, 100)]
+# the WebP at the same setting, on average. Calibrated at original size on two images,
+# a 1920x1080 graphic (PNG) and a 5184x3456 photo (JPEG), for WebP q55..95: the average
+# AVIF/WebP size ratio is 0.90-0.92. Images differ a lot: with these values the graphic's
+# AVIF is 1-15 % larger than its WebP, the photo's 18-34 % smaller.
+AVIF_QUALITY_MAP = [(0, 0), (55, 51), (60, 53), (65, 54), (70, 55), (75, 58), (80, 65),
+                    (85, 73), (90, 83), (95, 93), (100, 100)]
 
 
 def avif_quality(q: int) -> int:
@@ -125,7 +128,7 @@ DEFAULT_SETTINGS = {
     "threads": max(1, min(4, os.cpu_count() or 2)),
     "webp": True,
     "avif": True,
-    "quality_choice": "high",  # high | very | custom
+    "quality_choice": "high",  # standard | high | very | custom
     "quality_custom": 82,
     "sizes": ["original"],     # ticked PRESETS keys
     "custom_width": 1000,
@@ -158,6 +161,8 @@ def load_settings() -> dict:
     for key in ("magick_path", "out_dir", "quality_choice"):
         if not isinstance(s[key], str):
             s[key] = DEFAULT_SETTINGS[key]
+    if s["quality_choice"] not in ("standard", "high", "very", "custom"):
+        s["quality_choice"] = DEFAULT_SETTINGS["quality_choice"]
     for key in ("webp", "avif", "suffix"):
         s[key] = bool(s[key])
     if not isinstance(s["sizes"], list):
@@ -706,7 +711,10 @@ def run_gui() -> None:
             ttk.Label(opt, text="Quality").grid(row=1, column=0, sticky="w")
             f2 = ttk.Frame(opt)
             f2.grid(row=1, column=1, sticky="w", pady=2)
-            ttk.Radiobutton(f2, text=f"High ({QUALITY_HIGH})", value="high", variable=self.v_qc).pack(side="left")
+            ttk.Radiobutton(f2, text=f"Standard ({QUALITY_STANDARD})", value="standard",
+                            variable=self.v_qc).pack(side="left")
+            ttk.Radiobutton(f2, text=f"High ({QUALITY_HIGH})", value="high",
+                            variable=self.v_qc).pack(side="left", padx=(12, 0))
             ttk.Radiobutton(f2, text=f"Very high ({QUALITY_VERY_HIGH})", value="very",
                             variable=self.v_qc).pack(side="left", padx=12)
             ttk.Radiobutton(f2, text="Custom", value="custom", variable=self.v_qc).pack(side="left")
@@ -784,6 +792,8 @@ def run_gui() -> None:
 
         def quality(self) -> int:
             c = self.v_qc.get()
+            if c == "standard":
+                return QUALITY_STANDARD
             if c == "high":
                 return QUALITY_HIGH
             if c == "very":
