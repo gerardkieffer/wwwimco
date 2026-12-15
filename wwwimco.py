@@ -25,19 +25,25 @@ from PIL import Image, ImageOps
 
 APP_NAME = "wwwimco"
 APP_LONG_NAME = "World Wide Web Image Converter"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 COPYRIGHT = "© Gérard Kieffer"
 
 # ---------------------------------------------------------------- configuration
-# Resize presets: (label, max width in px). Aspect ratio is kept, images are
-# never enlarged.  Edit freely.
-PRESETS: list[tuple[str, object]] = [
-    ("Original size (no resize)", None),
-    ("Featured image – 1200 px wide", 1200),
-    ("Full article width – 800 px wide", 800),
-    ("Full page width – 1920 px wide", 1920),
-    ("Custom width…", "custom"),
+# Output sizes: (key, label, max width in px). Several can be ticked at once.
+# Aspect ratio is kept, images are never enlarged.  Edit labels / widths freely.
+PRESETS: list[tuple[str, str, object]] = [
+    ("original", "Original", None),
+    ("featured", "Featured image 1200", 1200),
+    ("article", "Full article 800", 800),
+    ("page", "Full page 1920", 1920),
+    ("custom", "Custom", "custom"),
 ]
+PRESET_KEYS = [k for k, _, _ in PRESETS]
+CUSTOM_KEY = next((k for k, _, v in PRESETS if v == "custom"), None)  # None if no custom entry
+# labels used by version 1.0 in settings.json ("preset"), mapped to the new keys
+LEGACY_PRESETS = {"Original size (no resize)": "original", "Featured image – 1200 px wide": "featured",
+                  "Full article width – 800 px wide": "article", "Full page width – 1920 px wide": "page",
+                  "Custom width…": "custom"}
 QUALITY_HIGH = 80
 QUALITY_VERY_HIGH = 85
 
@@ -117,35 +123,46 @@ def settings_path() -> Path:
 DEFAULT_SETTINGS = {
     "magick_path": "",
     "threads": max(1, min(4, os.cpu_count() or 2)),
-    "overwrite": False,    # replace existing files in the output folder instead of numbering
     "webp": True,
     "avif": True,
     "quality_choice": "high",  # high | very | custom
     "quality_custom": 82,
-    "preset": PRESETS[0][0],
+    "sizes": ["original"],     # ticked PRESETS keys
     "custom_width": 1000,
+    "suffix": False,           # add the width to output names: photo-1200.webp
     "out_dir": "",
 }
 
 
 def load_settings() -> dict:
     s = dict(DEFAULT_SETTINGS)
+    loaded = {}
     try:
         loaded = json.loads(settings_path().read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             s.update(loaded)
+        else:
+            loaded = {}
     except Exception:
         pass
+    old_preset = loaded.get("preset")
+    if "sizes" not in loaded and isinstance(old_preset, str) and old_preset in LEGACY_PRESETS:
+        s["sizes"] = [LEGACY_PRESETS[old_preset]]  # settings of version 1.0
+    for old in ("preset", "overwrite"):  # no longer used
+        s.pop(old, None)
     # a hand-edited or damaged file must not be able to break the app
     try:
         s["threads"] = max(1, min(16, int(s["threads"])))
     except (TypeError, ValueError):
         s["threads"] = DEFAULT_SETTINGS["threads"]
-    for key in ("magick_path", "out_dir", "preset", "quality_choice"):
+    for key in ("magick_path", "out_dir", "quality_choice"):
         if not isinstance(s[key], str):
             s[key] = DEFAULT_SETTINGS[key]
-    for key in ("webp", "avif", "overwrite"):
+    for key in ("webp", "avif", "suffix"):
         s[key] = bool(s[key])
+    if not isinstance(s["sizes"], list):
+        s["sizes"] = list(DEFAULT_SETTINGS["sizes"])
+    s["sizes"] = [k for k in PRESET_KEYS if k in s["sizes"]]
     return s
 
 
@@ -170,26 +187,42 @@ class Source:
     via_magick: bool = False
     size: int = 0
     error: str = ""
+    mtime: float = 0.0     # to notice a file changed after it was added
+
+
+def _stat_sig(p: Path) -> tuple[int, float] | None:
+    try:
+        st = p.stat()
+        return st.st_size, st.st_mtime
+    except OSError:
+        return None
 
 
 @dataclass
 class Plan:
     action: str            # "convert" | "skip" | "error"
     outputs: list[str] = field(default_factory=list)  # output extensions
-    resize_to: int | None = None
+    sizes: list[int | None] = field(default_factory=lambda: [None])  # chosen widths, None = original
     note: str = ""
-    max_width: int | None = None  # the chosen target width; never enlarge beyond the source
+    suffix: bool = False   # add the width to the output names: photo-1200.webp
 
 
 @dataclass
 class Result:
     status: str            # "done" | "skipped" | "error" | "cancelled"
-    outputs: list[tuple[str, Path, int]] = field(default_factory=list)  # (ext, path, bytes)
+    outputs: list[tuple[str, Path, int, int]] = field(default_factory=list)  # (ext, path, bytes, width)
     message: str = ""
 
 
 def probe(path: str | Path, magick: str = "") -> Source:
-    p = Path(path)
+    src = _probe(Path(path), magick)
+    sig = _stat_sig(src.path)
+    if sig:
+        src.mtime = sig[1]
+    return src
+
+
+def _probe(p: Path, magick: str) -> Source:
     try:
         size = p.stat().st_size
     except OSError as e:
@@ -222,31 +255,66 @@ def probe(path: str | Path, magick: str = "") -> Source:
     return Source(p, size=size, error="Unsupported or unreadable image")
 
 
-def make_plan(src: Source, formats: list[str], target_w: int | None) -> Plan:
-    """Decide what will happen to this file for the current options."""
+def output_widths(width: int, sizes: list[int | None], modern: bool = False) -> list[int]:
+    """The distinct widths written for an image `width` px wide. A size the image is
+    smaller than gives its own width (never enlarged). Already-WebP/AVIF images only
+    get the sizes that actually shrink them."""
+    out: list[int] = []
+    for t in sizes:
+        w = width if t is None or width <= t else t
+        if modern and w == width:
+            continue
+        if w not in out:
+            out.append(w)
+    return out
+
+
+def output_stem(src: Source, width: int, suffix: bool) -> str:
+    return f"{src.path.stem}-{width}" if suffix else src.path.stem
+
+
+def make_plan(src: Source, formats: list[str], sizes, suffix: bool = False) -> Plan:
+    """Decide what will happen to this file for the current options.
+    `sizes`: list of target widths (None = original size); a single value is accepted too."""
+    if sizes is None or isinstance(sizes, int):
+        sizes = [sizes]
+    sizes = list(dict.fromkeys(sizes))
+    suffix = suffix or len(sizes) > 1   # several sizes of one image need distinct names
     if src.error:
         return Plan("error", note=src.error)
     if src.animated:
         return Plan("skip", note="Animated image – skipped")
-    needs_resize = bool(target_w) and src.width > target_w
-    smaller = bool(target_w) and src.width <= target_w
+    if not sizes:
+        return Plan("skip", note="No size selected")
+    widths = output_widths(src.width, sizes, src.modern)
+    bigger = [t for t in sizes if t and src.width < t]   # targets this image is smaller than
+    px = ", ".join(str(w) for w in widths) + " px"
     if src.modern:
         name = MODERN_FORMATS[src.fmt].upper()
-        if needs_resize:
-            return Plan("convert", [MODERN_FORMATS[src.fmt]], target_w,
-                        f"{name} – already web format, resize only → {target_w} px",
-                        max_width=target_w)
-        if smaller:
-            return Plan("skip", note=f"{name} – already web format and smaller than target ({src.width} px)")
+        if widths:
+            return Plan("convert", [MODERN_FORMATS[src.fmt]], sizes,
+                        f"{name} – already web format, resize only → {px}", suffix)
+        if any(t for t in sizes):
+            return Plan("skip", note=f"{name} – already web format, {src.width} px: "
+                                     f"no ticked size makes it smaller")
         return Plan("skip", note=f"{name} – already web format; choose a size to resize")
     if not formats:
         return Plan("skip", note="No output format selected")
-    if needs_resize:
-        return Plan("convert", list(formats), target_w, f"Resize → {target_w} px", max_width=target_w)
-    if smaller:
-        return Plan("convert", list(formats), None,
-                    f"Smaller than target – kept at {src.width} px (not enlarged)", max_width=target_w)
-    return Plan("convert", list(formats), None, "Original size")
+    if len(sizes) == 1:
+        t = sizes[0]
+        if t is None:
+            note = "Original size"
+        elif bigger:
+            note = f"Smaller than target – kept at {src.width} px (not enlarged)"
+        elif t == src.width:
+            note = f"Already {t} px – kept as is"
+        else:
+            note = f"Resize → {t} px"
+    else:
+        note = f"{len(widths)} size{'s' if len(widths) > 1 else ''} → {px}"
+        if bigger:
+            note += f"  (smaller than {max(bigger)} – not enlarged)"
+    return Plan("convert", list(formats), sizes, note, suffix)
 
 
 def _path_key(p: Path) -> str:
@@ -262,14 +330,15 @@ class PathClaims:
 
     A name is refused (and the next one, 'name-1.ext', 'name-2.ext', ... tried) when it
     is the file being converted, any other source of the batch (`protected`), a name
-    already handed out in this batch, or - unless `overwrite` is on - any file that
-    already exists in the output folder."""
+    already handed out in this batch, or a file that already exists - unless the user
+    agreed to replace that file (`approved`) or `overwrite` is on."""
 
-    def __init__(self, protected=(), overwrite: bool = False) -> None:
+    def __init__(self, protected=(), overwrite: bool = False, approved=()) -> None:
         self._lock = threading.Lock()
         self._claimed: set[str] = set()
         self._protected = {_path_key(Path(p)) for p in protected}
         self._overwrite = overwrite
+        self._approved = {_path_key(Path(p)) for p in approved}
 
     def claim(self, outdir: Path, stem: str, ext: str, source: Path) -> Path:
         src_key = _path_key(source)
@@ -279,11 +348,27 @@ class PathClaims:
                 cand = outdir / (f"{stem}.{ext}" if n == 0 else f"{stem}-{n}.{ext}")
                 key = _path_key(cand)
                 taken = (key in self._claimed or key in self._protected or key == src_key
-                         or (cand.exists() and not self._overwrite))
+                         or (cand.exists() and not self._overwrite and key not in self._approved))
                 if not taken:
                     self._claimed.add(key)
                     return cand
                 n += 1
+
+
+def find_conflicts(jobs, protected=()) -> list[Path]:
+    """Existing files the batch would replace. `jobs`: (Source, Plan, output folder) items.
+    Asked before converting; names are allocated as convert_file() does, from the probed size."""
+    claims = PathClaims(protected=protected, overwrite=True)
+    found: list[Path] = []
+    for src, plan, outdir in jobs:
+        if plan.action != "convert":
+            continue
+        for w in output_widths(src.width, plan.sizes, src.modern):
+            for ext in plan.outputs:
+                p = claims.claim(Path(outdir), output_stem(src, w, plan.suffix), ext, src.path)
+                if p.exists():
+                    found.append(p)
+    return found
 
 
 def _icc_for_rgb(icc: bytes | None) -> bytes | None:
@@ -324,46 +409,85 @@ def _load(src: Source, magick: str):
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+class _Cancelled(Exception):
+    pass
+
+
 def convert_file(src: Source, plan: Plan, outdir: Path, quality: int, claims: PathClaims,
                  magick: str = "", cancel: threading.Event | None = None) -> Result:
     if cancel is not None and cancel.is_set():
         return Result("cancelled", message="Cancelled")
     if plan.action != "convert":
         return Result("skipped", message=plan.note)
-    written: list[Path] = []
+    # Every output is first written under a temporary name; only when all sizes and formats
+    # of this image succeeded are they put into place (_commit, which rolls back on failure).
+    # So a failure or a cancel leaves no partial files and keeps the files it would replace.
+    staged: list[tuple[Path, Path, str, int]] = []   # (tmp, final path, ext, width)
     try:
         im, icc = _load(src, magick)
         # decided on the image as actually loaded (after EXIF rotation), never enlarged
-        target = plan.max_width or plan.resize_to
-        resized = False
-        if target and im.width > target:
-            h = max(1, round(im.height * target / im.width))
-            im = im.resize((target, h), Image.LANCZOS)
-            resized = True
-        if src.modern and not resized:
+        widths = output_widths(im.width, plan.sizes, src.modern)
+        if not widths:
             return Result("skipped", message=f"{src.fmt} – already web format, nothing to resize")
         outdir.mkdir(parents=True, exist_ok=True)
-        outputs = []
-        for ext in plan.outputs:
-            path = claims.claim(outdir, src.path.stem, ext, src.path)
-            tmp = path.with_name(f".{path.name}.part")  # written aside, then renamed: no partial files
-            kw = {"icc_profile": icc} if icc else {}
-            try:
+        kw = {"icc_profile": icc} if icc else {}
+        for w in widths:
+            v = im if w == im.width else im.resize((w, max(1, round(im.height * w / im.width))), Image.LANCZOS)
+            for ext in plan.outputs:
+                if cancel is not None and cancel.is_set():
+                    raise _Cancelled()
+                path = claims.claim(outdir, output_stem(src, w, plan.suffix), ext, src.path)
+                tmp = path.with_name(f".{path.name}.part")
+                staged.append((tmp, path, ext, w))
                 if ext == "webp":
-                    im.save(tmp, "WEBP", quality=quality, method=6, **kw)
+                    v.save(tmp, "WEBP", quality=quality, method=6, **kw)
                 else:
-                    im.save(tmp, "AVIF", quality=avif_quality(quality), speed=6, **kw)
-                os.replace(tmp, path)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
-            written.append(path)
-            outputs.append((ext, path, path.stat().st_size))
-        return Result("done", outputs)
-    except Exception as e:  # report per file, keep the batch going
-        for p in written:  # all or nothing: don't leave half of a file's outputs behind
-            p.unlink(missing_ok=True)
+                    v.save(tmp, "AVIF", quality=avif_quality(quality), speed=6, **kw)
+        _commit([(tmp, path) for tmp, path, _, _ in staged])
+        return Result("done", [(ext, path, path.stat().st_size, w) for _, path, ext, w in staged])
+    except BaseException as e:  # report per file, keep the batch going
+        for tmp, _, _, _ in staged:
+            tmp.unlink(missing_ok=True)
+        if not isinstance(e, Exception):
+            raise
+        if isinstance(e, _Cancelled):
+            return Result("cancelled", message="Cancelled")
         return Result("error", message=f"{type(e).__name__}: {e} (no files written)")
+
+
+def _commit(pairs: list[tuple[Path, Path]]) -> None:
+    """Move every (temp, final) pair into place, or none of them.
+
+    Files about to be replaced are first renamed aside; if anything fails (e.g. a
+    target is open in another program) the new files are removed and the old ones
+    restored, then the error is raised. Temp files are left to the caller."""
+    backups: list[tuple[Path, Path]] = []   # (final, backup)
+    placed: list[Path] = []
+    try:
+        for _, final in pairs:
+            if final.exists():
+                n = 0
+                while True:
+                    bak = final.with_name(f".{final.name}.{n}.bak")
+                    if not bak.exists():
+                        break
+                    n += 1
+                os.replace(final, bak)
+                backups.append((final, bak))
+        for tmp, final in pairs:
+            os.replace(tmp, final)
+            placed.append(final)
+    except BaseException:
+        for final in placed:
+            final.unlink(missing_ok=True)
+        for final, bak in backups:
+            try:
+                os.replace(bak, final)
+            except OSError:
+                pass
+        raise
+    for _, bak in backups:
+        bak.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- GUI
@@ -386,7 +510,6 @@ def run_gui() -> None:
             self.resizable(False, False)
             self.v_path = tk.StringVar(value=app.settings["magick_path"])
             self.v_threads = tk.IntVar(value=app.settings["threads"])
-            self.v_over = tk.BooleanVar(value=app.settings["overwrite"])
             f = ttk.Frame(self, padding=12)
             f.grid()
             ttk.Label(f, text="ImageMagick (optional – only needed for HEIC, PSD, …):").grid(
@@ -406,9 +529,6 @@ def run_gui() -> None:
             ttk.Label(f, text="Parallel conversions:").grid(row=5, column=0, sticky="w", pady=(10, 0))
             ttk.Spinbox(f, from_=1, to=16, width=4, textvariable=self.v_threads).grid(
                 row=5, column=1, sticky="w", pady=(10, 0))
-            ttk.Checkbutton(f, text="Overwrite existing files in the output folder "
-                                    "(otherwise a number is added: name-1.webp)",
-                            variable=self.v_over).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
             bt = ttk.Frame(f)
             bt.grid(row=7, column=0, columnspan=3, sticky="e", pady=(14, 0))
             ttk.Button(bt, text="Save", command=self.save).pack(side="left", padx=4)
@@ -437,7 +557,6 @@ def run_gui() -> None:
 
         def save(self):
             self.app.settings["magick_path"] = self.v_path.get().strip()
-            self.app.settings["overwrite"] = bool(self.v_over.get())
             try:
                 self.app.settings["threads"] = max(1, min(16, int(self.v_threads.get())))
             except (tk.TclError, ValueError):
@@ -446,23 +565,73 @@ def run_gui() -> None:
             self.app.reprobe_errors()  # rows that failed only for lack of ImageMagick get another try
             self.destroy()
 
+    def ask_overwrite(parent, path: Path, index: int, count: int) -> str:
+        """Modal question for one existing file: 'overwrite' | 'all' | 'cancel'."""
+        d = tk.Toplevel(parent)
+        d.title("File already exists")
+        d.transient(parent)
+        d.resizable(False, False)
+        answer = {"v": "cancel"}
+
+        def pick(v):
+            answer["v"] = v
+            d.destroy()
+
+        f = ttk.Frame(d, padding=14)
+        f.pack()
+        head = f"“{path.name}” already exists in:" + (f"   ({index} of {count})" if count > 1 else "")
+        ttk.Label(f, text=head).pack(anchor="w")
+        ttk.Label(f, text=str(path.parent), foreground="#555").pack(anchor="w", pady=(2, 8))
+        ttk.Label(f, text="Replace it? Cancel stops before anything is converted.").pack(anchor="w")
+        bt = ttk.Frame(f)
+        bt.pack(anchor="e", pady=(12, 0))
+        ttk.Button(bt, text="Overwrite", command=lambda: pick("overwrite")).pack(side="left")
+        b_all = ttk.Button(bt, text="Overwrite all", command=lambda: pick("all"))
+        b_all.pack(side="left", padx=6)
+        b_cancel = ttk.Button(bt, text="Cancel", command=lambda: pick("cancel"))
+        b_cancel.pack(side="left")
+        d.protocol("WM_DELETE_WINDOW", lambda: pick("cancel"))
+        d.bind("<Escape>", lambda e: pick("cancel"))
+        d.bind("<Return>", lambda e: d.focus_get().invoke() if hasattr(d.focus_get(), "invoke") else None)
+        d.update_idletasks()  # centre on the main window (may be on a monitor with negative coordinates)
+        x = parent.winfo_rootx() + (parent.winfo_width() - d.winfo_reqwidth()) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - d.winfo_reqheight()) // 3
+        d.geometry(f"+{x}+{y}")
+        b_cancel.focus_set()
+        d.grab_set()
+        parent.wait_window(d)
+        return answer["v"]
+
     class App(tk.Tk):
         COLS = ("dims", "type", "plan", "result")
 
         def __init__(self):
             super().__init__()
             self.title(f"{APP_NAME} – {APP_LONG_NAME}")
-            self.geometry("940x600")
-            self.minsize(780, 480)
+            self.geometry("960x640")
+            self.minsize(800, 500)
             self.settings = load_settings()
             self.sources: dict[str, Source] = {}
             self.q: queue.Queue = queue.Queue()
             self.cancel = threading.Event()
             self.running = False
+            self.closed = False
             self.done_count = 0
             self.total = 0
             self._build()
             self.protocol("WM_DELETE_WINDOW", self.on_close)
+            self._fit_window()
+
+        def _fit_window(self):
+            """Make the window wide enough for the option rows; at 150 % display scaling the
+            text grows but the default pixel size does not."""
+            self.update_idletasks()
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            need_w = self.opt.winfo_reqwidth() + 40
+            w = min(max(960, need_w, self.winfo_reqwidth()), sw - 40)
+            h = min(max(640, self.winfo_reqheight()), sh - 80)
+            self.geometry(f"{w}x{h}")
+            self.minsize(min(max(800, need_w), sw - 40), min(500, sh - 80))
 
         # ---- layout
         def _build(self):
@@ -482,8 +651,9 @@ def run_gui() -> None:
             self.v_avif = tk.BooleanVar(value=s["avif"])
             self.v_qc = tk.StringVar(value=s["quality_choice"])
             self.v_qcustom = tk.StringVar(value=str(s["quality_custom"]))
-            self.v_preset = tk.StringVar(value=s["preset"])
+            self.v_sizes = {k: tk.BooleanVar(value=k in s["sizes"]) for k in PRESET_KEYS}
             self.v_width = tk.StringVar(value=str(s["custom_width"]))
+            self.v_suffix = tk.BooleanVar(value=s["suffix"])
             self.v_out = tk.StringVar(value=s["out_dir"])
 
             root = ttk.Frame(self, padding=10)
@@ -523,7 +693,7 @@ def run_gui() -> None:
             vs.grid(row=0, column=1, sticky="ns")
             self.tree.bind("<Delete>", lambda e: self.remove_selected())
 
-            opt = ttk.Frame(root)
+            opt = self.opt = ttk.Frame(root)
             opt.grid(row=2, column=0, sticky="we", pady=(10, 0))
             opt.columnconfigure(1, weight=1)
 
@@ -543,25 +713,35 @@ def run_gui() -> None:
             self.sp_q = ttk.Spinbox(f2, from_=1, to=100, width=4, textvariable=self.v_qcustom)
             self.sp_q.pack(side="left", padx=4)
 
-            ttk.Label(opt, text="Size").grid(row=2, column=0, sticky="w")
+            ttk.Label(opt, text="Sizes").grid(row=2, column=0, sticky="w")
             f3 = ttk.Frame(opt)
             f3.grid(row=2, column=1, sticky="w", pady=2)
-            self.cb = ttk.Combobox(f3, textvariable=self.v_preset, state="readonly", width=34,
-                                   values=[p[0] for p in PRESETS])
-            self.cb.pack(side="left")
+            for i, (key, label, _) in enumerate(PRESETS):
+                ttk.Checkbutton(f3, text=label, variable=self.v_sizes[key]).pack(
+                    side="left", padx=(0 if i == 0 else 10, 0))
             self.sp_w = ttk.Spinbox(f3, from_=16, to=20000, width=7, textvariable=self.v_width)
-            self.sp_w.pack(side="left", padx=6)
-            self.lbl_px = ttk.Label(f3, text="px wide")
-            self.lbl_px.pack(side="left")
+            self.lbl_px = ttk.Label(f3, text="px")
+            if CUSTOM_KEY:  # the width field belongs to the Custom checkbox (if PRESETS has one)
+                self.sp_w.pack(side="left", padx=4)
+                self.lbl_px.pack(side="left")
 
-            ttk.Label(opt, text="Output folder").grid(row=3, column=0, sticky="w")
+            ttk.Label(opt, text="File names").grid(row=3, column=0, sticky="w", padx=(0, 12))
+            f5 = ttk.Frame(opt)
+            f5.grid(row=3, column=1, sticky="w", pady=2)
+            self.chk_suffix = ttk.Checkbutton(f5, text="Add the width to the name (photo-1200.webp)",
+                                              variable=self.v_suffix)
+            self.chk_suffix.pack(side="left")
+            self.lbl_suffix = ttk.Label(f5, text="", foreground="#666")
+            self.lbl_suffix.pack(side="left", padx=8)
+
+            ttk.Label(opt, text="Output folder").grid(row=4, column=0, sticky="w")
             f4 = ttk.Frame(opt)
-            f4.grid(row=3, column=1, sticky="we", pady=2)
+            f4.grid(row=4, column=1, sticky="we", pady=2)
             f4.columnconfigure(0, weight=1)
             ttk.Entry(f4, textvariable=self.v_out).grid(row=0, column=0, sticky="we")
             ttk.Button(f4, text="Browse…", command=self.browse_out).grid(row=0, column=1, padx=(6, 0))
             ttk.Label(opt, text="(empty = an “output” folder next to each image)",
-                      foreground="#666").grid(row=4, column=1, sticky="w")
+                      foreground="#666").grid(row=5, column=1, sticky="w")
 
             bot = ttk.Frame(root)
             bot.grid(row=3, column=0, sticky="we", pady=(10, 0))
@@ -573,20 +753,34 @@ def run_gui() -> None:
             self.status = ttk.Label(root, text="Add images to begin.")
             self.status.grid(row=4, column=0, sticky="w", pady=(6, 0))
 
-            for v in (self.v_webp, self.v_avif, self.v_preset, self.v_width, self.v_qc):
+            for v in (self.v_webp, self.v_avif, self.v_width, self.v_qc, *self.v_sizes.values()):
                 v.trace_add("write", lambda *a: self.on_option_change())
             self.on_option_change()
 
         # ---- option helpers
-        def target_width(self) -> int | None:
-            val = dict(PRESETS).get(self.v_preset.get())
-            if val == "custom":
-                try:
-                    w = int(self.v_width.get())
-                    return w if w >= 16 else None
-                except ValueError:
-                    return None
-            return val  # type: ignore[return-value]
+        def custom_ticked(self) -> bool:
+            return bool(CUSTOM_KEY) and bool(self.v_sizes[CUSTOM_KEY].get())
+
+        def custom_width(self) -> int | None:
+            try:
+                w = int(self.v_width.get())
+                return w if 16 <= w <= 20000 else None
+            except ValueError:
+                return None
+
+        def target_sizes(self) -> list[int | None]:
+            """Ticked widths (None = original), without duplicates; an invalid custom width is left out."""
+            out: list[int | None] = []
+            for key, _, val in PRESETS:
+                if self.v_sizes[key].get():
+                    w = self.custom_width() if val == "custom" else val
+                    if (w is not None or val is None) and w not in out:
+                        out.append(w)  # type: ignore[arg-type]
+            return out
+
+        def use_suffix(self) -> bool:
+            # several sizes of one image need distinct names, so the width is always added then
+            return bool(self.v_suffix.get()) or len(self.target_sizes()) > 1
 
         def quality(self) -> int:
             c = self.v_qc.get()
@@ -606,17 +800,18 @@ def run_gui() -> None:
             return find_magick(self.settings["magick_path"])
 
         def on_option_change(self):
-            custom = dict(PRESETS).get(self.v_preset.get()) == "custom"
-            st = "normal" if custom else "disabled"
+            st = "normal" if self.custom_ticked() else "disabled"
             self.sp_w.config(state=st)
             self.lbl_px.config(state=st)
             self.sp_q.config(state="normal" if self.v_qc.get() == "custom" else "disabled")
+            several = len(self.target_sizes()) > 1
+            self.lbl_suffix.config(text="– always added when several sizes are ticked" if several else "")
             self.refresh_plans()
 
         def refresh_plans(self):
             if self.running:
                 return
-            tw, fm = self.target_width(), self.formats()
+            tw, fm = self.target_sizes(), self.formats()
             for iid, src in self.sources.items():
                 plan = make_plan(src, fm, tw)
                 self.tree.set(iid, "plan", plan.note)
@@ -646,6 +841,19 @@ def run_gui() -> None:
         def _dims_type(src: Source) -> tuple[str, str]:
             dims = f"{src.width} × {src.height}" if src.width else "–"
             return dims, (src.fmt or "?").replace("JPEG", "JPG")
+
+        def reprobe_all(self):
+            """Read every listed file's header again, so sizes and names match the file as it is now."""
+            magick = self.magick()
+            for iid, old in list(self.sources.items()):
+                if not old.error and _stat_sig(old.path) == (old.size, old.mtime):
+                    continue  # unchanged since it was read
+                new = probe(old.path, magick)
+                dims, typ = self._dims_type(new)
+                self.tree.set(iid, "dims", dims)
+                self.tree.set(iid, "type", typ)
+                self.sources[iid] = new
+            self.refresh_plans()
 
         def reprobe_errors(self):
             """Look again at rows that failed (e.g. 'Needs ImageMagick' before it was configured)."""
@@ -704,22 +912,39 @@ def run_gui() -> None:
                 self.btn.config(state="disabled")
                 self.status.config(text="Cancelling…")
                 return
-            fm, tw = self.formats(), self.target_width()
-            if dict(PRESETS).get(self.v_preset.get()) == "custom" and tw is None:
-                messagebox.showwarning(APP_NAME, "Enter a valid custom width (16 px or more).")
+            fm, tw, suffix = self.formats(), self.target_sizes(), self.use_suffix()
+            if self.custom_ticked() and self.custom_width() is None:
+                messagebox.showwarning(APP_NAME, "Enter a valid custom width (16 to 20000 px).")
                 return
+            if not tw:
+                messagebox.showwarning(APP_NAME, "Tick at least one size.")
+                return
+            outdir = self.v_out.get().strip()
+            self.reprobe_all()  # files may have changed since they were added: names depend on the width
             jobs = []
             for iid, src in self.sources.items():
-                plan = make_plan(src, fm, tw)
+                plan = make_plan(src, fm, tw, suffix)
                 if plan.action == "convert":
-                    jobs.append((iid, src, plan))
+                    od = Path(outdir) if outdir else src.path.parent / "output"
+                    jobs.append((iid, src, plan, od))
             if not jobs:
                 messagebox.showinfo(APP_NAME, "Nothing to convert. Add images and select at least one output "
                                               "format (WebP/AVIF files only need a resize size).")
                 return
-            outdir = self.v_out.get().strip()
+            # existing files are only replaced if the user says so, one by one or all at once
+            protected = list(self.sources)
+            conflicts = find_conflicts([(s, p, od) for _, s, p, od in jobs], protected)
+            for i, path in enumerate(conflicts, 1):
+                ans = ask_overwrite(self, path, i, len(conflicts))
+                if self.closed:  # the main window was closed while the question was shown
+                    return
+                if ans == "cancel":
+                    self.status.config(text="Cancelled – nothing was converted.")
+                    return
+                if ans == "all":
+                    break
             quality, magick = self.quality(), self.magick()
-            for iid, _, _ in jobs:
+            for iid, *_ in jobs:
                 self.tree.set(iid, "result", "waiting…")
             self.cancel.clear()
             self.running = True
@@ -728,23 +953,23 @@ def run_gui() -> None:
             self.btn.config(text="Cancel")
             self.status.config(text=f"Converting 0 / {self.total}…")
             self.stats = {"done": 0, "skipped": 0, "error": 0, "cancelled": 0}
-            self.pending = {iid for iid, _, _ in jobs}
+            self.pending = {iid for iid, *_ in jobs}
             self.fatal = ""
             self.worker = threading.Thread(
                 target=self._worker, daemon=True,
-                args=(jobs, outdir, quality, magick, list(self.sources), self.settings["overwrite"],
-                      self.settings["threads"]))
+                args=(jobs, quality, magick, protected, conflicts, self.settings["threads"]))
             self.worker.start()
             self.after(100, self._poll)
 
-        def _worker(self, jobs, outdir, quality, magick, protected, overwrite, threads):
+        def _worker(self, jobs, quality, magick, protected, approved, threads):
             try:
-                # no file of the list may be overwritten, whatever the output folder is
-                claims = PathClaims(protected=protected, overwrite=overwrite)
+                # no file of the list may be overwritten, whatever the output folder is; other
+                # existing files only if approved above (anything new since then gets a number)
+                claims = PathClaims(protected=protected, approved=approved)
+                new_dirs = {od for *_, od in jobs if not od.exists()}  # removed again if left empty
 
                 def one(job):
-                    iid, src, plan = job
-                    od = Path(outdir) if outdir else src.path.parent / "output"
+                    iid, src, plan, od = job
                     return convert_file(src, plan, od, quality, claims, magick, self.cancel)
 
                 with ThreadPoolExecutor(max_workers=max(1, int(threads))) as ex:
@@ -755,6 +980,11 @@ def run_gui() -> None:
                         except Exception as e:  # never let one file stop the batch
                             res = Result("error", message=f"{type(e).__name__}: {e}")
                         self.q.put((futures[fut], res))
+                for od in new_dirs:  # e.g. cancelled before anything was written there
+                    try:
+                        od.rmdir()  # only succeeds if empty
+                    except OSError:
+                        pass
             except Exception as e:
                 self.fatal = f"{type(e).__name__}: {e}"
             finally:
@@ -774,8 +1004,15 @@ def run_gui() -> None:
                     self.pending.discard(iid)
                     if res.status == "done":
                         src = self.sources[iid]
-                        txt = "  ·  ".join(f"{e.upper()} {fmt_size(sz)}" for e, _, sz in res.outputs)
-                        best = min(sz for _, _, sz in res.outputs)
+                        widths = list(dict.fromkeys(w for *_, w in res.outputs))
+                        if len(widths) == 1:
+                            txt = "  ·  ".join(f"{e.upper()} {fmt_size(sz)}" for e, _, sz, _ in res.outputs)
+                        else:
+                            total = sum(sz for _, _, sz, _ in res.outputs)
+                            txt = (f"{len(res.outputs)} files, {'/'.join(map(str, widths))} px, "
+                                   f"{fmt_size(total)} in all")
+                        # compared with the source: the smallest file of the largest size
+                        best = min(sz for _, _, sz, w in res.outputs if w == max(widths))
                         tag = "done"
                         if src.size:
                             change = (best - src.size) * 100 / src.size
@@ -819,9 +1056,11 @@ def run_gui() -> None:
                     return
                 self.cancel.set()
                 self.worker.join(timeout=20)  # files being written finish cleanly, the rest are skipped
+            self.closed = True
             s = self.settings
             s.update(webp=self.v_webp.get(), avif=self.v_avif.get(), quality_choice=self.v_qc.get(),
-                     preset=self.v_preset.get(), out_dir=self.v_out.get().strip())
+                     sizes=[k for k in PRESET_KEYS if self.v_sizes[k].get()],
+                     suffix=bool(self.v_suffix.get()), out_dir=self.v_out.get().strip())
             for k, v in (("quality_custom", self.v_qcustom), ("custom_width", self.v_width)):
                 try:
                     s[k] = int(v.get())
@@ -840,10 +1079,11 @@ def selftest(report: str) -> int:
         d = Path(tempfile.mkdtemp(prefix="wic_self_"))
         Image.effect_noise((1600, 1000), 50).convert("RGB").save(d / "t.png")
         src = probe(d / "t.png")
-        plan = make_plan(src, ["webp", "avif"], 800)
+        plan = make_plan(src, ["webp", "avif"], [1200, 800], suffix=True)
         res = convert_file(src, plan, d / "o", QUALITY_HIGH, PathClaims())
-        ok = res.status == "done" and all(Image.open(p).width == 800 for _, p, _ in res.outputs)
-        msg = f"{'OK' if ok else 'FAIL'} {res.status} {[(e, s) for e, _, s in res.outputs]} {res.message}"
+        ok = (res.status == "done" and len(res.outputs) == 4
+              and all(Image.open(p).width == w and p.stem.endswith(f"-{w}") for _, p, _, w in res.outputs))
+        msg = f"{'OK' if ok else 'FAIL'} {res.status} {[(p.name, s) for _, p, s, _ in res.outputs]} {res.message}"
         shutil.rmtree(d, ignore_errors=True)
     except Exception as e:
         ok, msg = False, f"FAIL {type(e).__name__}: {e}"
